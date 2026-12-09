@@ -24,6 +24,9 @@ type (
 		Content  []Stringer
 		RealName string
 		Status   FsStatus
+		// Original — содержимое файла на диске на момент чтения или последней
+		// записи: перед записью сверяется с диском, чтобы не затереть чужие правки
+		Original []byte
 	}
 	Template struct {
 		Template *template.Template
@@ -35,6 +38,9 @@ type (
 		Parent   Node
 		Value    string
 		Items    []Stringer
+		// Detached — значение вставки не удалось определить (например, две вставки
+		// подряд без известного значения); такая вставка не обновляется
+		Detached bool
 	}
 	Imports struct {
 		Template *template.Imports

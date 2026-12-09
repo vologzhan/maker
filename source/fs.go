@@ -1,6 +1,7 @@
 package source
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	slicesCommon "github.com/vologzhan/maker-common/slices"
@@ -59,13 +60,61 @@ func (n *File) GetRealName() string    { return n.RealName }
 func (n *Dir) UpdateRealName()         { n.RealName = concat(n.Name) }
 func (n *File) UpdateRealName()        { n.RealName = concat(n.Name) }
 
+// ErrChangedOnDisk — файл изменился на диске после чтения; запись отменена,
+// чтобы не затереть чужие правки.
+type ErrChangedOnDisk struct {
+	Path string
+}
+
+func (e *ErrChangedOnDisk) Error() string {
+	return fmt.Sprintf("source: file '%s' changed on disk after it was read", e.Path)
+}
+
 func SaveRecursive(node Node) error {
 	fs, err := upToFsNode(node)
 	if err != nil {
 		return err
 	}
 
+	// проверка до записи: либо записываются все файлы, либо ни один
+	if err := checkUnchanged(fs, false); err != nil {
+		return err
+	}
+
 	return saveRecursive(fs)
+}
+
+// checkUnchanged — файлы, которые будут перезаписаны или удалены, на диске
+// совпадают с прочитанными.
+func checkUnchanged(node Fs, removed bool) error {
+	switch n := node.(type) {
+	case *Dir:
+		removed = removed || n.Status == FsStatusDeleted
+		for _, item := range n.Items {
+			if err := checkUnchanged(item, removed); err != nil {
+				return err
+			}
+		}
+	case *File:
+		if n.Original == nil {
+			return nil
+		}
+		if !removed && n.Status != FsStatusChanged && n.Status != FsStatusDeleted {
+			return nil
+		}
+
+		realPath, err := buildRealPath(n)
+		if err != nil {
+			return err
+		}
+
+		current, err := os.ReadFile(realPath)
+		if err != nil || !bytes.Equal(current, n.Original) {
+			return &ErrChangedOnDisk{realPath}
+		}
+	}
+
+	return nil
 }
 
 func saveRecursive(node Fs) error {
@@ -218,6 +267,7 @@ func createFile(node *File) error {
 		return err
 	}
 
+	node.Original = content
 	node.UpdateRealName()
 
 	return nil
@@ -278,6 +328,8 @@ func updateFile(f *File) error {
 	if err != nil {
 		return err
 	}
+
+	f.Original = content
 
 	return nil
 }

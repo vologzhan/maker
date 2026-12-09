@@ -40,6 +40,11 @@ func templateHasValue(n Node) bool {
 }
 
 func (n *Insert) String() string {
+	if n.Detached {
+		// значение не определено: исходный текст выводится как есть
+		return n.Value
+	}
+
 	if n.Template.Func != nil {
 		return n.Template.Func(n.Value)
 	}

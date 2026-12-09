@@ -97,6 +97,8 @@ func readFile(file *File) error {
 		return err
 	}
 
+	file.Original = content
+
 	file.Status = FsStatusNotChanged
 
 	return nil
@@ -118,7 +120,7 @@ func readDir(dir *Dir) error {
 		if entry.IsDir() {
 			item = &Dir{nil, dir, nil, nil, entry.Name(), FsStatusNotRead}
 		} else {
-			item = &File{nil, dir, nil, nil, entry.Name(), FsStatusNotRead}
+			item = &File{Parent: dir, RealName: entry.Name(), Status: FsStatusNotRead}
 		}
 		dir.Items = append(dir.Items, item)
 	}
@@ -165,7 +167,7 @@ func readDir(dir *Dir) error {
 		case *template.Dir:
 			item = &Dir{tpl, dir, nil, nil, "", FsStatusNotExist}
 		case *template.File:
-			item = &File{tpl, dir, nil, nil, "", FsStatusNotExist}
+			item = &File{Template: tpl, Parent: dir, Status: FsStatusNotExist}
 		default:
 			return fmt.Errorf("source: readDir: unexpected template node type: %T", tpl)
 		}

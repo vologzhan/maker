@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
-	"github.com/vologzhan/maker-common/slices"
+	slicesHelper "github.com/vologzhan/maker-common/slices"
 	"github.com/vologzhan/maker-common/strcase"
 	"github.com/vologzhan/maker/source"
 	"github.com/vologzhan/maker/template"
+	"slices"
+	"strings"
 )
 
 type Node struct {
@@ -18,6 +20,10 @@ type Node struct {
 	entrypoints []source.Node
 	inserts     map[string][]*source.Insert
 	values      map[string]string
+	keysRead    map[string]bool
+	// keyed — значения узла прочитаны из ключа или заданы при создании;
+	// узлы без ключа (найденные только по не ключевым точкам входа) — фантомы
+	keyed bool
 }
 
 func New(tpl *template.Namespace, srcPath string) (*Node, error) {
@@ -47,6 +53,9 @@ func (n *Node) SetValues(values map[string]string) error {
 		n.values[name] = value
 
 		for _, ins := range n.inserts[name] {
+			if ins.Detached {
+				continue
+			}
 			if err := ins.SetValue(value); err != nil {
 				return err
 			}
@@ -67,6 +76,7 @@ func (n *Node) CreateChild(nspace string, id uuid.UUID, values map[string]string
 	}
 
 	child := newNode(id, tpl, n, values)
+	child.keyed = true
 	n.children[tpl.Name] = append(n.children[tpl.Name], child)
 
 	for _, tplEntry := range tpl.Entrypoints {
@@ -97,6 +107,17 @@ func (n *Node) CreateChild(nspace string, id uuid.UUID, values map[string]string
 	return child, nil
 }
 
+// HasValue — значение с таким именем есть в шаблоне namespace узла.
+func (n *Node) HasValue(name string) bool {
+	return n.template.Values[name]
+}
+
+// HasNamespace — в шаблоне есть дочерний namespace с таким именем.
+func (n *Node) HasNamespace(nspace string) bool {
+	_, ok := n.template.Children[nspace]
+	return ok
+}
+
 func (n *Node) Children(nspace string) ([]*Node, error) {
 	tpl, ok := n.template.Children[nspace]
 	if !ok {
@@ -107,7 +128,20 @@ func (n *Node) Children(nspace string) ([]*Node, error) {
 		return nil, err
 	}
 
-	return n.children[nspace], nil
+	if len(tpl.Keys) == 0 {
+		return n.children[nspace], nil
+	}
+
+	// фантомы: файл совпал с шаблоном точки входа (например, лишний файл
+	// в директории), но ключа у узла нет
+	var out []*Node
+	for _, child := range n.children[nspace] {
+		if child.keyed {
+			out = append(out, child)
+		}
+	}
+
+	return out, nil
 }
 
 func (n *Node) Delete() error {
@@ -125,7 +159,7 @@ func (n *Node) Delete() error {
 		}
 	}
 
-	n.parent.children[n.template.Name] = slices.Delete(n.parent.children[n.template.Name], n)
+	n.parent.children[n.template.Name] = slicesHelper.Delete(n.parent.children[n.template.Name], n)
 
 	return nil
 }
@@ -152,11 +186,17 @@ func (n *Node) getCurrentOrParent(nspace string) *Node {
 }
 
 func (n *Node) readKeys(tpl *template.Namespace) error {
-	if _, ok := n.children[tpl.Name]; ok {
+	// дети могут появиться раньше чтения ключей: из точек входа, которые
+	// прочитались вместе с родительской директорией (например, файлы с не
+	// ключевой вставкой в имени), поэтому прочитанность ключей учитывается отдельно
+	if n.keysRead[tpl.Name] {
 		return nil
 	}
 
-	n.children[tpl.Name] = []*Node{} // already read
+	n.keysRead[tpl.Name] = true
+	if _, ok := n.children[tpl.Name]; !ok {
+		n.children[tpl.Name] = []*Node{}
+	}
 
 	for _, tplKey := range tpl.Keys {
 		if _, err := readSourceByTemplate(n, tplKey); err != nil {
@@ -269,7 +309,19 @@ func readSourceByTemplate(node *Node, tpl template.Fs) (bool, error) {
 			return false, err
 		}
 
+		processed := make(map[source.Node]bool)
 		for _, src := range sources {
+			// содержимое файла, который сам является точкой входа дочернего
+			// namespace, разбирается через файл: иначе вставки дочернего
+			// namespace окажутся на уровне текущего узла
+			if f, ok := src.GetParent().(*source.File); ok && isChildEntry(node, f) {
+				src = f
+			}
+			if processed[src] {
+				continue
+			}
+			processed[src] = true
+
 			if err := getInserts(node, src); err != nil {
 				return false, err
 			}
@@ -280,6 +332,122 @@ func readSourceByTemplate(node *Node, tpl template.Fs) (bool, error) {
 	}
 
 	return isFound, nil
+}
+
+// hasDetachedMerge — у точки входа есть отсоединённая вставка имени дочернего
+// namespace или вставка имени с пустым значением.
+func hasDetachedMerge(node *Node, src source.Node) bool {
+	for _, child := range source.GetChildren(src) {
+		i, ok := child.(*source.Insert)
+		if !ok || !i.Template.ForMerge || node.getCurrentOrParent(i.Template.Namespace) != nil {
+			continue
+		}
+		if i.Detached || i.Value == "" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// resolveAdjacentInserts делит текст двух вставок подряд (▶ControllerName◀▶EndpointName◀):
+// регулярное выражение делит его произвольно, поэтому граница берётся по уже
+// известному значению одной из вставок. Если граница не находится, обе вставки
+// помечаются Detached и не обновляются, чтобы не испортить код.
+func resolveAdjacentInserts(node *Node, children []source.Node) {
+	for i := 0; i+1 < len(children); i++ {
+		a, okA := children[i].(*source.Insert)
+		b, okB := children[i+1].(*source.Insert)
+		if !okA || !okB || len(a.Template.Items) > 0 || len(b.Template.Items) > 0 {
+			continue
+		}
+		if !adjacentInTemplate(a.Template, b.Template) {
+			continue
+		}
+
+		text := a.Value + b.Value
+
+		if known, ok := knownInsertText(node, a); ok && strings.HasPrefix(text, known) {
+			a.Value, b.Value = known, text[len(known):]
+			continue
+		}
+		if known, ok := knownInsertText(node, b); ok && strings.HasSuffix(text, known) {
+			a.Value, b.Value = text[:len(text)-len(known)], known
+			continue
+		}
+
+		a.Detached = true
+		b.Detached = true
+	}
+}
+
+// adjacentInTemplate — вставки идут подряд в одном списке узлов шаблона
+// (а не, например, последняя вставка имени файла и первая вставка содержимого).
+func adjacentInTemplate(a, b *template.Insert) bool {
+	if a.Parent() != b.Parent() {
+		return false
+	}
+
+	var siblings [][]template.Node
+	switch p := a.Parent().(type) {
+	case *template.File:
+		siblings = [][]template.Node{p.Name, p.Content}
+	case *template.Dir:
+		siblings = [][]template.Node{p.Name}
+	case *template.Template:
+		siblings = [][]template.Node{p.Items}
+	case *template.Insert:
+		siblings = [][]template.Node{p.Items}
+	case *template.Import:
+		siblings = [][]template.Node{p.Name, p.Alias}
+	}
+
+	for _, list := range siblings {
+		for i := 0; i+1 < len(list); i++ {
+			if list[i] == template.Node(a) && list[i+1] == template.Node(b) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// knownInsertText — текст вставки по уже известному значению её namespace.
+func knownInsertText(node *Node, ins *source.Insert) (string, bool) {
+	owner := node.getCurrentOrParent(ins.Template.Namespace)
+	if owner == nil {
+		return "", false
+	}
+
+	value := owner.values[ins.Template.Name]
+	if value == "" {
+		return "", false
+	}
+	if ins.Template.Func != nil {
+		value = ins.Template.Func(value)
+	}
+
+	return value, true
+}
+
+// isChildEntry — файл является точкой входа дочернего (не текущего и не родительского) namespace.
+func isChildEntry(node *Node, f *source.File) bool {
+	if !template.IsEntry(f.GetTemplate()) {
+		return false
+	}
+
+	for _, child := range f.Name {
+		ins, ok := child.(*source.Insert)
+		if !ok || !ins.Template.ForMerge {
+			continue
+		}
+		if node.getCurrentOrParent(ins.Template.Namespace) == nil {
+			return true
+		}
+	}
+
+	return false
 }
 
 func setInserts(node *Node, src source.Node) error {
@@ -306,14 +474,22 @@ func setInserts(node *Node, src source.Node) error {
 }
 
 func getInserts(node *Node, src source.Node) error {
-	if ins, ok := src.(*source.Insert); ok {
+	if ins, ok := src.(*source.Insert); ok && ins.Parent != nil {
+		resolveAdjacentInserts(node, source.GetChildren(ins.Parent))
+	}
+	resolveAdjacentInserts(node, source.GetChildren(src))
+
+	if ins, ok := src.(*source.Insert); ok && !ins.Detached {
 		nodeForInsert := node.getCurrentOrParent(ins.Template.Namespace)
 		if nodeForInsert == nil {
 			return fmt.Errorf("maker: Node.getInserts: namespace '%s' does not exist", ins.Template.Namespace)
 		}
-		nodeForInsert.inserts[ins.Template.Name] = append(nodeForInsert.inserts[ins.Template.Name], ins)
+		if !slices.Contains(nodeForInsert.inserts[ins.Template.Name], ins) {
+			nodeForInsert.inserts[ins.Template.Name] = append(nodeForInsert.inserts[ins.Template.Name], ins)
+		}
 		if ins.Template.IsKey {
 			nodeForInsert.values[ins.Template.Name] = ins.Value
+			nodeForInsert.keyed = true
 		}
 	}
 
@@ -321,7 +497,7 @@ func getInserts(node *Node, src source.Node) error {
 		var ins *source.Insert
 		for _, child := range source.GetChildren(src) {
 			i, ok := child.(*source.Insert)
-			if !ok || !i.Template.ForMerge {
+			if !ok || !i.Template.ForMerge || i.Detached {
 				continue
 			}
 			if parent := node.getCurrentOrParent(i.Template.Namespace); parent != nil {
@@ -332,8 +508,15 @@ func getInserts(node *Node, src source.Node) error {
 			break
 		}
 
-		if ins == nil {
-			return errors.New("engine: getInserts: namespace name not found")
+		if ins == nil || ins.Value == "" {
+			// имя дочернего узла не определилось (вставки отсоединены или
+			// значение пустое): строка остаётся обычным кодом
+			if hasDetachedMerge(node, src) {
+				return nil
+			}
+			if ins == nil {
+				return errors.New("engine: getInserts: namespace name not found")
+			}
 		}
 
 		var child *Node
@@ -350,11 +533,17 @@ func getInserts(node *Node, src source.Node) error {
 				return fmt.Errorf("engine: getInserts: child namespace '%s' does not exist", strcase.ToSnake(ins.Template.Namespace))
 			}
 
-			child = newNode(uuid.New(), childTpl, node, nil)
+			// значение для слияния: если ключ прочитается позже, он его перезапишет,
+			// а узел из другой точки входа найдёт этот узел по имени
+			child = newNode(uuid.New(), childTpl, node, map[string]string{
+				ins.Template.Name: ins.Value,
+			})
 			node.children[ins.Template.Namespace] = append(node.children[ins.Template.Namespace], child)
 		}
 
-		child.entrypoints = append(child.entrypoints, src)
+		if !slices.Contains(child.entrypoints, src) {
+			child.entrypoints = append(child.entrypoints, src)
+		}
 		node = child
 	}
 
@@ -380,5 +569,7 @@ func newNode(id uuid.UUID, tpl *template.Namespace, parent *Node, values map[str
 		nil,
 		make(map[string][]*source.Insert),
 		values,
+		make(map[string]bool),
+		false,
 	}
 }

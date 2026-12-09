@@ -8,7 +8,7 @@ import (
 
 func New(tpl *template.Dir, path string) *Dir {
 	dir := &Dir{tpl, nil, make([]Stringer, 1), nil, path, FsStatusNotRead}
-	dir.Name[0] = &Insert{tpl.Name[0].(*template.Insert), dir, path, nil}
+	dir.Name[0] = &Insert{Template: tpl.Name[0].(*template.Insert), Parent: dir, Value: path}
 
 	return dir
 }
@@ -98,12 +98,9 @@ func createNodeRecursive(tpl template.Node, parent Node, skipEntry bool) Node {
 			return nil
 		}
 		src := &File{
-			tpl,
-			parent.(*Dir),
-			nil,
-			nil,
-			"",
-			FsStatusNew,
+			Template: tpl,
+			Parent:   parent.(*Dir),
+			Status:   FsStatusNew,
 		}
 		for _, tpl := range tpl.Name {
 			if newNode := createNodeRecursive(tpl, src, true); newNode != nil {
@@ -126,7 +123,7 @@ func createNodeRecursive(tpl template.Node, parent Node, skipEntry bool) Node {
 		}
 		return src
 	case *template.Insert:
-		src := &Insert{tpl, parent, "", nil}
+		src := &Insert{Template: tpl, Parent: parent}
 		if len(tpl.Items) > 0 {
 			for _, tpl := range tpl.Items {
 				src.Items = append(src.Items, createNodeRecursive(tpl, src, true).(Stringer))
