@@ -16,6 +16,10 @@ func (n *LineFeed) String() string  { return strings.Repeat("\n", n.Value) }
 
 func (n *Template) String() string {
 	if n.Template.Entry {
+		if endsWithBlock(n.Items) {
+			// перевод строки последней строки принадлежит блочной вставке
+			return concat(n.Items)
+		}
 		return fmt.Sprintf("%s\n", concat(n.Items))
 	}
 	if templateHasValue(n) {
@@ -23,6 +27,18 @@ func (n *Template) String() string {
 	}
 
 	return ""
+}
+
+// endsWithBlock — последняя непустая строка узлов — блочная вставка.
+func endsWithBlock(items []Stringer) bool {
+	for i := len(items) - 1; i >= 0; i-- {
+		if _, ok := items[i].(*LineFeed); ok {
+			continue
+		}
+		ins, ok := items[i].(*Insert)
+		return ok && ins.Template != nil && ins.Template.Block
+	}
+	return false
 }
 
 func templateHasValue(n Node) bool {
@@ -43,6 +59,13 @@ func (n *Insert) String() string {
 	if n.Detached {
 		// значение не определено: исходный текст выводится как есть
 		return n.Value
+	}
+
+	if n.Template.Block {
+		if n.Value == "" {
+			return ""
+		}
+		return n.Value + "\n"
 	}
 
 	if n.Template.Func != nil {

@@ -19,9 +19,9 @@ var controllerTpl = fstest.MapFS{
 	"tpl/controller/{!controller-name}/di.txt.t": {Data: []byte("package ▶controller_name◀\n" +
 		"\n" +
 		"func New() {\n" +
-		"\tg := group(\"▶⬇Controller➡Path◀\")\n" +
+		"\tg := group(\"▶⬇Controller➡Path≔◀\")\n" +
 		"\n" +
-		"⏩\tg.Add(\"▶⬇Endpoint➡Path◀\", ▶⬇EndpointName◀)⏪\n" +
+		"⏩\tg.Add(\"▶⬇Endpoint➡Path≔◀\", ▶⬇EndpointName◀)⏪\n" +
 		"}\n")},
 	"tpl/controller/{!controller-name}/{endpoint-name}.txt.t": {Data: []byte("type ▶EndpointName◀ struct{}\n" +
 		"\n" +

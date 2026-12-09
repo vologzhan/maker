@@ -36,7 +36,14 @@ type (
 		ForMerge  bool
 		Func      func(string) string
 		Items     []Node
-		parent    Node
+		// HasDefault — вставка задана с значением по умолчанию (`≔текст`), Default — его текст
+		HasDefault bool
+		Default    string
+		// Block — блочная вставка (`▶☰Ns➡Name◀`): одна на строке шаблона, значение —
+		// строки исходника между соседними строками шаблона; перевод строки после
+		// вставки принадлежит ей (выводится только при непустом значении)
+		Block  bool
+		parent Node
 	}
 	Imports struct {
 		Items  []*Import

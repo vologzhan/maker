@@ -24,6 +24,9 @@ type templateLine struct {
 	// строка с tplEntry — вложенный дочерний шаблон, повторяется 0..n раз
 	entryLines []*templateLine
 	entryTail  int
+
+	// block — строка шаблона из одной блочной вставки
+	block *template.Insert
 }
 
 // entryState — разбор многострочного дочернего шаблона.
@@ -35,19 +38,26 @@ type entryState struct {
 	next    int // индекс следующей ожидаемой строки шаблона
 	tail    int // сколько ещё пустых строк забрать после последней строки
 	child   *entryState
-	// skipLF — предыдущая строка — вложенный дочерний шаблон: перевод строки
-	// после неё выводит сам вложенный шаблон
+	// skipLF — предыдущая строка — вложенный дочерний шаблон или блочная
+	// вставка: перевод строки после неё выводит она сама
 	skipLF bool
+	// stop — строка исходника, на которой заканчивается запись: следующая
+	// запись или строка шаблона после дочернего шаблона (конец блока в последней строке)
+	stop func(string) (bool, error)
+	// inBlock — собираются строки блочной вставки block
+	inBlock    bool
+	block      *template.Insert
+	blockLines []string
 }
 
 // newEntryState — состояние разбора дочернего шаблона, чья первая строка
 // уже разобрана в src; nil, если шаблон однострочный.
-func newEntryState(src *Template, tplLine *templateLine) *entryState {
+func newEntryState(src *Template, tplLine *templateLine, stop func(string) (bool, error)) *entryState {
 	if len(tplLine.entryLines) <= 1 && tplLine.entryTail == 0 {
 		return nil
 	}
 
-	e := &entryState{src: src, tplLine: tplLine, next: 1}
+	e := &entryState{src: src, tplLine: tplLine, next: 1, stop: stop}
 	if len(tplLine.entryLines) == 1 {
 		e.tail = tplLine.entryTail
 	}
@@ -57,6 +67,18 @@ func newEntryState(src *Template, tplLine *templateLine) *entryState {
 
 // handle обрабатывает строку исходника; false — строка не относится к шаблону.
 func (e *entryState) handle(value string) (bool, error) {
+	if e.inBlock {
+		end, err := e.blockEnds(value)
+		if err != nil {
+			return false, err
+		}
+		if !end {
+			e.blockLines = append(e.blockLines, value)
+			return true, nil
+		}
+		e.flushBlock()
+	}
+
 	if e.child != nil {
 		handled, err := e.child.handle(value)
 		if err != nil {
@@ -72,6 +94,11 @@ func (e *entryState) handle(value string) (bool, error) {
 	}
 
 	if e.next < len(e.tplLine.entryLines) {
+		if block := e.tplLine.entryLines[e.next].block; block != nil {
+			e.inBlock, e.block, e.blockLines = true, block, nil
+			e.advance()
+			return e.handle(value)
+		}
 		handled, err := e.handleLine(value)
 		if err != nil || handled {
 			return handled, err
@@ -119,7 +146,7 @@ func (e *entryState) handleNested(value string, tplLine *templateLine) (bool, er
 		e.newLine()
 		inner := &Template{tplLine.tplEntry, e.src, line}
 		e.src.Items = append(e.src.Items, inner)
-		e.child = newEntryState(inner, tplLine)
+		e.child = newEntryState(inner, tplLine, e.stopAfter(tplLine, e.next))
 		e.skipLF = true
 		return true, nil
 	}
@@ -129,6 +156,9 @@ func (e *entryState) handleNested(value string, tplLine *templateLine) (bool, er
 	e.advance()
 	if e.next == len(e.tplLine.entryLines) {
 		return false, nil
+	}
+	if e.tplLine.entryLines[e.next].block != nil {
+		return e.handle(value)
 	}
 	if e.tplLine.entryLines[e.next].tplEntry != nil {
 		return e.handleLine(value)
@@ -145,6 +175,62 @@ func (e *entryState) handleNested(value string, tplLine *templateLine) (bool, er
 	e.appendLine(line, matched)
 
 	return true, nil
+}
+
+// blockEnds — строка исходника заканчивает блочную вставку: совпала со
+// следующей строкой шаблона или заканчивает запись. Пустая строка — часть блока.
+func (e *entryState) blockEnds(value string) (bool, error) {
+	if value == "" {
+		return false, nil
+	}
+	if e.next < len(e.tplLine.entryLines) {
+		matched, err := lineMatches(value, e.tplLine.entryLines[e.next])
+		if err != nil || matched {
+			return matched, err
+		}
+	}
+	if e.stop == nil {
+		return false, nil
+	}
+	return e.stop(value)
+}
+
+// flushBlock добавляет собранную блочную вставку в запись.
+func (e *entryState) flushBlock() {
+	e.inBlock = false
+	e.newLine()
+	nodes := blockNodes(e.block, e.src, e.blockLines)
+	e.src.Items = append(e.src.Items, nodes...)
+	if len(nodes) > 1 {
+		e.tail = max(0, e.tail-nodes[1].(*LineFeed).Value)
+	}
+	e.skipLF = true
+}
+
+// flushBlocks добавляет недособранные блочные вставки: файл закончился.
+func (e *entryState) flushBlocks() {
+	if e.child != nil {
+		e.child.flushBlocks()
+	}
+	if e.inBlock {
+		e.flushBlock()
+	}
+}
+
+// stopAfter — конец записи вложенного дочернего шаблона из строки idx:
+// его следующая запись, следующая строка шаблона или конец текущей записи.
+func (e *entryState) stopAfter(tplLine *templateLine, idx int) func(string) (bool, error) {
+	if idx+1 < len(e.tplLine.entryLines) {
+		return matcher(tplLine, e.tplLine.entryLines[idx+1])
+	}
+	m := matcher(tplLine)
+	return func(value string) (bool, error) {
+		matched, err := m(value)
+		if err != nil || matched || e.stop == nil {
+			return matched, err
+		}
+		return e.stop(value)
+	}
 }
 
 func (e *entryState) appendLine(line []Stringer, matched bool) {
@@ -173,6 +259,7 @@ func (e *entryState) newLine() {
 // finish достраивает пустые строки в конце дочернего шаблона, если файл
 // закончился раньше них: иначе следующий добавленный элемент встанет вплотную.
 func (e *entryState) finish() {
+	e.flushBlocks()
 	if e.child != nil {
 		e.child.finish()
 	}
@@ -185,7 +272,73 @@ func (e *entryState) finish() {
 }
 
 func (e *entryState) done() bool {
-	return e.child == nil && e.next == len(e.tplLine.entryLines) && e.tail == 0
+	return e.child == nil && !e.inBlock && e.next == len(e.tplLine.entryLines) && e.tail == 0
+}
+
+// matcher — строка исходника совпадает с одной из строк шаблона.
+func matcher(lines ...*templateLine) func(string) (bool, error) {
+	return func(value string) (bool, error) {
+		for _, line := range lines {
+			matched, err := lineMatches(value, line)
+			if err != nil || matched {
+				return matched, err
+			}
+		}
+		return false, nil
+	}
+}
+
+// lineMatches — строка исходника совпадает со строкой шаблона (nil и строка
+// без узлов, например импорты, не совпадают ни с чем).
+func lineMatches(value string, line *templateLine) (bool, error) {
+	if line == nil || len(line.nodes) == 0 || line.block != nil {
+		return false, nil
+	}
+	_, matched, err := parse(value, line.nodes, nil)
+	return matched, err
+}
+
+// readBlock собирает строки блочной вставки, начиная с src, до строки, на
+// которой stop возвращает true (пустая строка — всегда часть блока), или до
+// конца файла; возвращает строки и первую строку после блока.
+func readBlock(src *sourceLine, stop func(string) (bool, error)) ([]string, *sourceLine, error) {
+	var lines []string
+	for ; src != nil && !isFileEnd(src); src = src.next {
+		if src.value != "" {
+			end, err := stop(src.value)
+			if err != nil {
+				return nil, nil, err
+			}
+			if end {
+				break
+			}
+		}
+		lines = append(lines, src.value)
+	}
+
+	return lines, src, nil
+}
+
+// isFileEnd — пустая строка после завершающего "\n" файла.
+func isFileEnd(src *sourceLine) bool {
+	return src.next == nil && src.value == ""
+}
+
+// blockNodes — узлы исходника блочной вставки из её строк. Значение — строки
+// через "\n" без пустых строк в конце: они — отдельный перевод строки после
+// вставки, поэтому пустой блок (ноль строк) и блок из пустых строк различимы.
+func blockNodes(tpl *template.Insert, parent Node, lines []string) []Stringer {
+	n := len(lines)
+	for n > 0 && lines[n-1] == "" {
+		n--
+	}
+
+	out := []Stringer{&Insert{Template: tpl, Parent: parent, Value: strings.Join(lines[:n], "\n")}}
+	if blank := len(lines) - n; blank > 0 {
+		out = append(out, &LineFeed{nil, parent, blank})
+	}
+
+	return out
 }
 
 type sourceLine struct {
@@ -205,7 +358,7 @@ func parseContent(content []byte, file *File) error {
 	for ; srcLine != nil; srcLine = srcLine.next {
 		// пустая строка после завершающего "\n" — артефакт разбиения на строки:
 		// перевод строки уже добавлен вместе с предыдущей строкой
-		if srcLine.next == nil && srcLine.value == "" {
+		if isFileEnd(srcLine) {
 			if entry != nil {
 				entry.finish()
 			}
@@ -229,7 +382,7 @@ func parseContent(content []byte, file *File) error {
 		// строка шаблона, которой нет во всём оставшемся исходнике (например,
 		// неиспользуемый импорт), пропускается: иначе разбор останавливается на ней
 		if srcLine.value != "" && state == stateBase {
-			for tplLine != nil && tplLine.tplEntry == nil && tplLine.imports == nil && len(tplLine.nodes) > 0 {
+			for tplLine != nil && tplLine.tplEntry == nil && tplLine.imports == nil && tplLine.block == nil && len(tplLine.nodes) > 0 {
 				found, err := tplLineInRest(srcLine, tplLine, file, found)
 				if err != nil {
 					return err
@@ -249,6 +402,18 @@ func parseContent(content []byte, file *File) error {
 			file.Content = append(file.Content, &Word{nil, file, strings.Join(tail, "\n")})
 
 			break
+		}
+		if tplLine.block != nil && state == stateBase {
+			lines, rest, err := readBlock(srcLine, matcher(tplLine.next))
+			if err != nil {
+				return err
+			}
+			file.Content = append(file.Content, blockNodes(tplLine.block, file, lines)...)
+			tplLine = tplLine.next
+			if rest == nil || isFileEnd(rest) {
+				break
+			}
+			srcLine = rest
 		}
 		if srcLine.value == "" {
 			file.Content = append(file.Content, &LineFeed{nil, file, 1})
@@ -312,7 +477,7 @@ func parseContent(content []byte, file *File) error {
 			src := &Template{tplLine.tplEntry, file, line}
 			file.Content = append(file.Content, src)
 
-			entry = newEntryState(src, tplLine)
+			entry = newEntryState(src, tplLine, matcher(tplLine, tplLine.next))
 			continue
 		}
 		if matched {
@@ -330,7 +495,7 @@ func parseContent(content []byte, file *File) error {
 				// записи закончились, начались записи следующего дочернего шаблона
 				src := &Template{next.tplEntry, file, line}
 				file.Content = append(file.Content, src)
-				entry = newEntryState(src, next)
+				entry = newEntryState(src, next, matcher(next, next.next))
 				tplLine = next
 				continue
 			}
@@ -341,6 +506,10 @@ func parseContent(content []byte, file *File) error {
 			}
 		}
 		file.Content = append(file.Content, append(line, &LineFeed{nil, file, 1})...)
+	}
+
+	if entry != nil {
+		entry.flushBlocks()
 	}
 
 	return nil
@@ -408,6 +577,13 @@ func splitTplToLines(content []template.Node) *templateLine {
 		case *template.Imports:
 			imps = n
 			continue
+		case *template.Insert:
+			if n.Block {
+				// блочная вставка — отдельная строка (перевод строки после неё убран из шаблона)
+				prev.next = &templateLine{nodes: []template.Node{n}, block: n}
+				prev = prev.next
+				continue
+			}
 		case *template.Template:
 			if n.Entry {
 				prev.next = newEntryLine(n)
@@ -446,6 +622,11 @@ func splitEntryToLines(items []template.Node) ([]*templateLine, int) {
 				cur = nil
 			}
 			lines = append(lines, newEntryLine(inner))
+			tail = 0
+			continue
+		}
+		if ins, ok := item.(*template.Insert); ok && ins.Block {
+			lines = append(lines, &templateLine{nodes: []template.Node{ins}, block: ins})
 			tail = 0
 			continue
 		}
@@ -607,10 +788,6 @@ func parse(str string, tplNodes []template.Node, parent Node) ([]Stringer, bool,
 	return srcNodes, matched, nil
 }
 
-// PathInsertName — вставка с таким именем хранит путь (маршрут URL и т.п.):
-// её значение может содержать "/" и быть пустым.
-const PathInsertName = "path"
-
 func compileRegexp(tpls []template.Node) (*regexp.Regexp, error) {
 	var buf strings.Builder
 	buf.WriteString("^")
@@ -635,7 +812,8 @@ func buildRegexp(tpls template.Node) string {
 		return `([\t ]+)`
 	case *template.Insert:
 		if len(tpl.Items) == 0 {
-			if tpl.Name == PathInsertName {
+			// вставка со значением по умолчанию (≔) — свободная: любые символы, в том числе "/", и пустое значение
+			if tpl.HasDefault {
 				return `(.*?)`
 			}
 			// "/" исключён намеренно: иначе с шаблонами совпадают комментарии "// ..."

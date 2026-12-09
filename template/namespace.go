@@ -23,7 +23,7 @@ func New(fsys fs.FS, pathPrefix string) (*Namespace, error) {
 	}
 
 	dir.Name = []Node{
-		&Insert{"", "path", true, true, nil, nil, nil},
+		&Insert{Name: "path", IsKey: true, ForMerge: true, HasDefault: true},
 	}
 	dir.Entry = true
 

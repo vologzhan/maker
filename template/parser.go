@@ -67,17 +67,82 @@ func parseName(name string) []Node {
 }
 
 func parseContent(content []byte) []Node {
-	return parse(&strategyBase{
+	return ownBlockLineFeeds(parse(&strategyBase{
 		lexer: lexer.NewContentLexer(string(content)),
-	})
+	}), false)
 }
 
 func parseContentGo(content []byte) []Node {
-	return parse(&strategyFileGo{
+	return ownBlockLineFeeds(parse(&strategyFileGo{
 		strategyBase: strategyBase{
 			lexer: lexer.NewContentLexer(string(content)),
 		},
-	})
+	}), false)
+}
+
+// ownBlockLineFeeds убирает из шаблона перевод строки после блочной вставки:
+// он принадлежит вставке и выводится только при непустом значении. Блочная
+// вставка стоит одна на строке: перед ней начало файла или перевод строки,
+// после — перевод строки (в дочернем шаблоне — может быть его конец).
+func ownBlockLineFeeds(nodes []Node, inEntry bool) []Node {
+	out := make([]Node, 0, len(nodes))
+	for i := 0; i < len(nodes); i++ {
+		switch n := nodes[i].(type) {
+		case *Template:
+			if n.Entry {
+				n.Items = ownBlockLineFeeds(n.Items, true)
+			} else if hasBlock(n.Items) {
+				panic("template: block insert (☰) must be alone on its line")
+			}
+		case *Insert:
+			if !n.Block {
+				break
+			}
+			if !isLineStart(out, inEntry) {
+				panic("template: block insert (☰) must be alone on its line")
+			}
+			out = append(out, n)
+			if i+1 == len(nodes) {
+				if inEntry {
+					continue
+				}
+				panic("template: block insert (☰) must be followed by line feed")
+			}
+			lf, ok := nodes[i+1].(*LineFeed)
+			if !ok {
+				panic("template: block insert (☰) must be followed by line feed")
+			}
+			i++
+			if lf.Value > 1 {
+				out = append(out, &LineFeed{Value: lf.Value - 1})
+			}
+			continue
+		}
+		out = append(out, nodes[i])
+	}
+
+	return out
+}
+
+// isLineStart — следующий узел шаблона начинает строку.
+func isLineStart(prev []Node, inEntry bool) bool {
+	if len(prev) == 0 {
+		return !inEntry
+	}
+	_, ok := prev[len(prev)-1].(*LineFeed)
+	return ok
+}
+
+func hasBlock(nodes []Node) bool {
+	for _, n := range nodes {
+		if ins, ok := n.(*Insert); ok && ins.Block {
+			return true
+		}
+		if tpl, ok := n.(*Template); ok && hasBlock(tpl.Items) {
+			return true
+		}
+	}
+	return false
 }
 
 func parse(s strategy) []Node {
@@ -151,8 +216,10 @@ func (s *strategyBase) handle(tok lexer.Token) interface{} {
 
 type strategyTemplate struct {
 	strategyBase
-	state  stateTemplate
-	hasKey bool
+	state      stateTemplate
+	hasKey     bool
+	hasDefault bool
+	isBlock    bool
 }
 
 type stateTemplate int
@@ -188,33 +255,50 @@ func (s *strategyTemplate) handle(tok lexer.Token) interface{} {
 		s.state = stateInsert
 	case lexer.TemplateCondition:
 		s.state = stateInsertWithCondition
+	case lexer.TemplateDefault:
+		s.hasDefault = true
+	case lexer.TemplateBlock:
+		if len(s.buf) > 0 || s.hasKey {
+			panic("template: block marker (☰) must follow the insert start (▶) immediately")
+		}
+		s.isBlock = true
 	case lexer.TemplateEnd:
+		if s.isBlock && s.state != stateInsert {
+			panic("template: block marker (☰) is allowed only in a simple insert")
+		}
 		switch s.state {
 		case stateInsert:
 			name := strcase.ToSnake(s.buf[1].(*Word).Value)
-			return &Insert{
-				strcase.ToSnake(s.buf[0].(*Word).Value),
-				name,
-				s.hasKey,
-				isInsertForMerge(name),
-				nil,
-				nil,
-				nil,
+			ins := &Insert{
+				Namespace: strcase.ToSnake(s.buf[0].(*Word).Value),
+				Name:      name,
+				IsKey:     s.hasKey,
+				ForMerge:  isInsertForMerge(name),
+				Block:     s.isBlock,
 			}
+			if s.hasDefault {
+				ins.HasDefault = true
+				ins.Default = textOf(s.buf[2:])
+			}
+			return ins
 		case stateInsertWithCondition:
+			if s.hasDefault {
+				panic("template: default value (≔) is allowed only in a simple insert")
+			}
 			name := strcase.ToSnake(s.buf[1].(*Word).Value)
 			return &Insert{
-				strcase.ToSnake(s.buf[0].(*Word).Value),
-				name,
-				s.hasKey,
-				isInsertForMerge(name),
-				nil,
-				s.buf[2:],
-				nil,
+				Namespace: strcase.ToSnake(s.buf[0].(*Word).Value),
+				Name:      name,
+				IsKey:     s.hasKey,
+				ForMerge:  isInsertForMerge(name),
+				Items:     s.buf[2:],
 			}
 		case stateSimpleTemplate:
 			return &Template{s.buf, false, nil}
 		case stateInsertWithFunc:
+			if s.hasDefault {
+				panic("template: default value (≔) is allowed only in a simple insert")
+			}
 			if s.hasKey && len(s.buf) == 0 {
 				return &key{}
 			}
@@ -231,13 +315,11 @@ func (s *strategyTemplate) handle(tok lexer.Token) interface{} {
 			nspace, name, f := splitToNamespaceNameFunction(insertBuf.String())
 
 			return &Insert{
-				nspace,
-				name,
-				s.hasKey,
-				isInsertForMerge(name),
-				f,
-				nil,
-				nil,
+				Namespace: nspace,
+				Name:      name,
+				IsKey:     s.hasKey,
+				ForMerge:  isInsertForMerge(name),
+				Func:      f,
 			}
 		}
 	default:
@@ -474,6 +556,22 @@ func (s *strategyImport) appendEntry(tpl *Template) {
 		}
 	}
 	s.imps.Items = append(s.imps.Items, &Import{name, alias, true, nil})
+}
+
+// textOf — текст узлов Word и Separator подряд (значение по умолчанию).
+func textOf(nodes []Node) string {
+	var buf strings.Builder
+	for _, item := range nodes {
+		switch item := item.(type) {
+		case *Word:
+			buf.WriteString(item.Value)
+		case *Separator:
+			buf.WriteString(item.Value)
+		default:
+			panic(fmt.Sprintf("template: default value, unexpected node type '%T'", item))
+		}
+	}
+	return buf.String()
 }
 
 func isInsertForMerge(name string) bool {

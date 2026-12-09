@@ -183,7 +183,7 @@ func TestParseSkipsMissingTemplateLine(t *testing.T) {
 		")\n" +
 		"\n" +
 		"func New() {\n" +
-		"\tg := group(\"▶⬇Controller➡Path◀\")\n" +
+		"\tg := group(\"▶⬇Controller➡Path≔◀\")\n" +
 		"}\n"
 	src := "package entity\n" +
 		"\n" +

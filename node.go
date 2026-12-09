@@ -483,6 +483,11 @@ func setInserts(node *Node, src source.Node) error {
 
 		node.inserts[ins.Template.Name] = append(node.inserts[ins.Template.Name], ins)
 
+		// значение по умолчанию пишется, если значения при создании нет; становится значением узла
+		if _, ok := node.values[ins.Template.Name]; !ok && ins.Template.HasDefault {
+			node.values[ins.Template.Name] = ins.Template.Default
+		}
+
 		if err := ins.SetValue(node.values[ins.Template.Name]); err != nil {
 			return err
 		}
