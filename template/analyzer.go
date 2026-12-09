@@ -1,6 +1,9 @@
 package template
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 func analyze(current Node, nspace *Namespace) {
 	for _, child := range getChildren(current) {
@@ -119,7 +122,10 @@ func addKeyForce(nspace *Namespace, fs Fs) {
 		panic(fmt.Sprintf("temlate: analyze: unexpected node type '%T'", current))
 	}
 
-	lastKey := nspace.Keys[len(nspace.Keys)-1]
+	lastKey := nearestKeyAncestor(nspace, fs)
+	if lastKey == nil {
+		panic(fmt.Sprintf("template: key {!}-folder %q has no key ancestor in namespace %q", fsName(fs), nspace.Name))
+	}
 	var path []Fs
 	for current := fs; ; current = current.ParentFs() {
 		path = append(path, current)
@@ -132,6 +138,42 @@ func addKeyForce(nspace *Namespace, fs Fs) {
 	for i := len(path) - 1; i > 0; i-- {
 		path[i].(*Dir).NextInKeyPath = path[i-1]
 	}
+}
+
+// nearestKeyAncestor — ближайший предок fs среди ключей namespace и его родителей.
+// Ключи могут идти вперемешку: ключ-файл после ключа-папки не предок подпапки, а ключ-папка
+// может лежать в родительском namespace (как {!service-name} в шаблоне go).
+func nearestKeyAncestor(nspace *Namespace, fs Fs) Fs {
+	var keys []Fs
+	for ns := nspace; ns != nil; ns = ns.Parent {
+		keys = append(keys, ns.Keys...)
+	}
+	for current := fs.ParentFs(); current != nil; current = current.ParentFs() {
+		for _, k := range keys {
+			if k == current {
+				return k
+			}
+		}
+	}
+	return nil
+}
+
+// fsName — имя для сообщений: слова имени без вставок.
+func fsName(fs Fs) string {
+	var names []Node
+	switch current := fs.(type) {
+	case *Dir:
+		names = current.Name
+	case *File:
+		names = current.Name
+	}
+	var buf strings.Builder
+	for _, n := range names {
+		if w, ok := n.(*Word); ok {
+			buf.WriteString(w.Value)
+		}
+	}
+	return buf.String()
 }
 
 func addToSliceOrReplaceLast(ins *Insert, slice []Fs) []Fs {
