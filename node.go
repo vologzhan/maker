@@ -80,17 +80,9 @@ func (n *Node) CreateChild(nspace string, id uuid.UUID, values map[string]string
 	n.children[tpl.Name] = append(n.children[tpl.Name], child)
 
 	for _, tplEntry := range tpl.Entrypoints {
-		srcParent := findSourceByTemplate(n, tplEntry.Parent())
-		if srcParent == nil {
-			_, err := readSourceRecursive(n, tplEntry.Parent())
-			if err != nil {
-				return nil, err
-			}
-
-			srcParent = findSourceByTemplate(n, tplEntry.Parent())
-			if srcParent == nil {
-				return nil, errors.New("maker: CreateChild: parent node not found")
-			}
+		srcParent, err := n.entryParent(tplEntry.Parent())
+		if err != nil {
+			return nil, err
 		}
 
 		srcEntry, err := source.CreateEntry(tplEntry, srcParent)
@@ -198,8 +190,10 @@ func (n *Node) readKeys(tpl *template.Namespace) error {
 		n.children[tpl.Name] = []*Node{}
 	}
 
+	// ключ вложенного дочернего шаблона лежит в файле, который является
+	// точкой входа не текущего узла, а одного из родителей
 	for _, tplKey := range tpl.Keys {
-		if _, err := readSourceByTemplate(n, tplKey); err != nil {
+		if err := n.readUp(tplKey); err != nil {
 			return err
 		}
 	}
@@ -209,21 +203,21 @@ func (n *Node) readKeys(tpl *template.Namespace) error {
 
 func (n *Node) readPaths() error {
 	for _, tpl := range n.template.Paths {
-		node := n
+		if err := n.readUp(tpl); err != nil {
+			return err
+		}
+	}
 
-		for {
-			isFound, err := readSourceByTemplate(node, tpl)
-			if err != nil {
-				return err
-			}
-			if isFound {
-				break
-			}
-			if node.parent == nil {
-				break
-			}
+	return nil
+}
 
-			node = node.parent
+// readUp читает исходник шаблона через ближайший узел (текущий или родительский),
+// в точках входа которого этот шаблон есть.
+func (n *Node) readUp(tpl template.Fs) error {
+	for node := n; node != nil; node = node.parent {
+		isFound, err := readSourceByTemplate(node, tpl)
+		if err != nil || isFound {
+			return err
 		}
 	}
 
@@ -238,6 +232,36 @@ func (n *Node) getEntryByTemplate(tpl template.Node) source.Node {
 	}
 	return nil
 }
+
+// entryParent — узел исходника, в который вставляется точка входа нового дочернего
+// узла. Недостающие статические директории на пути к нему создаются.
+func (n *Node) entryParent(tpl template.Node) (source.Node, error) {
+	if src := findSourceByTemplate(n, tpl); src != nil {
+		return src, nil
+	}
+
+	if _, err := readSourceRecursive(n, tpl); err != nil && !errors.Is(err, errSourceNotFound) {
+		return nil, err
+	}
+	if src := findSourceByTemplate(n, tpl); src != nil {
+		return src, nil
+	}
+
+	dirTpl, ok := tpl.(*template.Dir)
+	if !ok {
+		return nil, errors.New("maker: CreateChild: parent node not found")
+	}
+	for _, entry := range n.entrypoints {
+		entryFs, ok := entry.(source.Fs)
+		if ok && template.IsChildOrCurrent(entry.GetTemplate(), tpl) {
+			return source.CreatePath(entryFs, dirTpl)
+		}
+	}
+
+	return nil, errors.New("maker: CreateChild: parent node not found")
+}
+
+var errSourceNotFound = errors.New("maker: findSourceByTemplate: node not found")
 
 func findSourceByTemplate(node *Node, tpl template.Node) source.Node {
 	for _, src := range node.entrypoints {
@@ -293,7 +317,7 @@ func readSourceRecursive(node *Node, tpl template.Node) (source.Node, error) {
 		return foundNode, nil
 	}
 
-	return nil, errors.New("maker: findSourceByTemplate: node not found")
+	return nil, errSourceNotFound
 }
 
 func readSourceByTemplate(node *Node, tpl template.Fs) (bool, error) {

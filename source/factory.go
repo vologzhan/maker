@@ -33,36 +33,59 @@ func addEntryToParent(child, parent Node) error {
 	case *Imports:
 		parent.Items = append(parent.Items, child.(*Import))
 	case *File:
-		tpl := child.GetTemplate()
-
-		var tplPrev template.Node
-		for _, n := range parent.Template.Content {
-			if n == tpl {
-				break
-			}
-			if _, ok := n.(*template.LineFeed); !ok {
-				tplPrev = n
-			}
+		content, err := insertEntry(parent.Template.Content, parent.Content, child.(Stringer))
+		if err != nil {
+			return err
 		}
-
-		for i := len(parent.Content) - 1; i >= 0; i-- {
-			currentTpl := parent.Content[i].GetTemplate()
-			if currentTpl == tpl {
-				parent.Content = slices.Insert(parent.Content, i+1, child.(Stringer))
-				return nil
-			}
-			if currentTpl == tplPrev {
-				parent.Content = slices.Insert(parent.Content, i+2, child.(Stringer)) // вставка после перевода строки
-				return nil
-			}
+		parent.Content = content
+	case *Template:
+		// вложенный дочерний шаблон
+		items, err := insertEntry(parent.Template.Items, parent.Items, child.(Stringer))
+		if err != nil {
+			return err
 		}
-
-		return fmt.Errorf("source: addEntryToParent: in file no found place to insert node")
+		parent.Items = items
 	default:
 		return fmt.Errorf("source: addEntryToParent: unexpected parent node type '%T'", parent)
 	}
 
 	return nil
+}
+
+// insertEntry вставляет дочерний шаблон после последней записи того же шаблона,
+// а если записей нет — после ближайшего предшествующего ему в шаблоне узла,
+// который есть в исходнике (например, после записей другого дочернего шаблона).
+func insertEntry(tplItems []template.Node, items []Stringer, child Stringer) ([]Stringer, error) {
+	tpl := child.GetTemplate()
+
+	var tplPrev []template.Node // ближайший — первым
+	for _, n := range tplItems {
+		if n == tpl {
+			break
+		}
+		if _, ok := n.(*template.LineFeed); !ok {
+			tplPrev = append([]template.Node{n}, tplPrev...)
+		}
+	}
+
+	for _, want := range append([]template.Node{tpl}, tplPrev...) {
+		for i := len(items) - 1; i >= 0; i-- {
+			if items[i].GetTemplate() != want {
+				continue
+			}
+
+			pos := i + 1
+			if _, ok := items[i].(*Template); !ok && want != tpl && pos < len(items) {
+				if _, ok := items[pos].(*LineFeed); ok {
+					pos++ // вставка после перевода строки
+				}
+			}
+
+			return slices.Insert(items, pos, child), nil
+		}
+	}
+
+	return nil, fmt.Errorf("source: addEntryToParent: in file no found place to insert node")
 }
 
 func createNodeRecursive(tpl template.Node, parent Node, skipEntry bool) Node {
@@ -119,7 +142,10 @@ func createNodeRecursive(tpl template.Node, parent Node, skipEntry bool) Node {
 		}
 		src := &Template{tpl, parent, nil}
 		for _, tpl := range tpl.Items {
-			src.Items = append(src.Items, createNodeRecursive(tpl, src, true).(Stringer))
+			// вложенный дочерний шаблон создаётся вместе со своим узлом
+			if newNode := createNodeRecursive(tpl, src, true); newNode != nil {
+				src.Items = append(src.Items, newNode.(Stringer))
+			}
 		}
 		return src
 	case *template.Insert:
@@ -161,4 +187,66 @@ func createNodeRecursive(tpl template.Node, parent Node, skipEntry bool) Node {
 	default:
 		panic(fmt.Sprintf("source: createNodeRecursive: unexpected node type '%T'", tpl))
 	}
+}
+
+// CreatePath создаёт в исходнике недостающие директории на пути от src к шаблону
+// директории tpl и возвращает её. Создаются только статические директории
+// (имя без вставок, не точка входа дочернего шаблона), без содержимого.
+func CreatePath(src Fs, tpl *template.Dir) (*Dir, error) {
+	if _, err := Read(src, tpl); err != nil {
+		return nil, err
+	}
+
+	nearest, path := findNearestNodeAndPath(src, tpl)
+	dir, ok := nearest.(*Dir)
+	if !ok {
+		return nil, fmt.Errorf("source: CreatePath: unexpected parent node type '%T'", nearest)
+	}
+
+	for d := dir; d != nil && d != src; d = d.Parent {
+		if d.Status != FsStatusNotExist {
+			continue
+		}
+		name, err := staticDirName(d.Template, d)
+		if err != nil {
+			return nil, err
+		}
+		d.Name, d.Status = name, FsStatusNew
+	}
+
+	for _, p := range path {
+		dirTpl, ok := p.(*template.Dir)
+		if !ok {
+			return nil, fmt.Errorf("source: CreatePath: unexpected template node type '%T'", p)
+		}
+		child := &Dir{dirTpl, dir, nil, nil, "", FsStatusNew}
+		name, err := staticDirName(dirTpl, child)
+		if err != nil {
+			return nil, err
+		}
+		child.Name = name
+		dir.Items = append(dir.Items, child)
+		dir = child
+	}
+
+	return dir, nil
+}
+
+// staticDirName — имя статической директории из шаблона; у директории со вставкой
+// в имени или точки входа имя без значений не построить — ошибка.
+func staticDirName(tpl *template.Dir, dir *Dir) ([]Stringer, error) {
+	if tpl.Entry {
+		return nil, fmt.Errorf("source: CreatePath: directory is an entry of a child template")
+	}
+
+	var name []Stringer
+	for _, n := range tpl.Name {
+		word, ok := n.(*template.Word)
+		if !ok {
+			return nil, fmt.Errorf("source: CreatePath: directory name is not static")
+		}
+		name = append(name, &Word{word, dir, word.Value})
+	}
+
+	return name, nil
 }

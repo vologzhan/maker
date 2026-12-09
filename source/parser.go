@@ -19,9 +19,10 @@ type templateLine struct {
 	tplEntry *template.Template
 	next     *templateLine
 
-	// многострочный дочерний шаблон: непустые строки шаблона по порядку
-	// (entryLines[0] == nodes) и число пустых строк в его конце
-	entryLines [][]template.Node
+	// многострочный дочерний шаблон: строки шаблона по порядку
+	// (entryLines[0].nodes == nodes) и число пустых строк в его конце;
+	// строка с tplEntry — вложенный дочерний шаблон, повторяется 0..n раз
+	entryLines []*templateLine
 	entryTail  int
 }
 
@@ -33,32 +34,52 @@ type entryState struct {
 	tplLine *templateLine
 	next    int // индекс следующей ожидаемой строки шаблона
 	tail    int // сколько ещё пустых строк забрать после последней строки
+	child   *entryState
+	// skipLF — предыдущая строка — вложенный дочерний шаблон: перевод строки
+	// после неё выводит сам вложенный шаблон
+	skipLF bool
+}
+
+// newEntryState — состояние разбора дочернего шаблона, чья первая строка
+// уже разобрана в src; nil, если шаблон однострочный.
+func newEntryState(src *Template, tplLine *templateLine) *entryState {
+	if len(tplLine.entryLines) <= 1 && tplLine.entryTail == 0 {
+		return nil
+	}
+
+	e := &entryState{src: src, tplLine: tplLine, next: 1}
+	if len(tplLine.entryLines) == 1 {
+		e.tail = tplLine.entryTail
+	}
+
+	return e
 }
 
 // handle обрабатывает строку исходника; false — строка не относится к шаблону.
 func (e *entryState) handle(value string) (bool, error) {
-	if e.next < len(e.tplLine.entryLines) {
-		e.src.Items = append(e.src.Items, &LineFeed{nil, e.src, 1})
-
-		if value != "" {
-			line, matched, err := parse(value, e.tplLine.entryLines[e.next], e.src)
-			if err != nil {
-				return false, err
-			}
-			e.src.Items = append(e.src.Items, line...)
-			if matched {
-				e.next++
-				if e.next == len(e.tplLine.entryLines) {
-					e.tail = e.tplLine.entryTail
-				}
-			}
+	if e.child != nil {
+		handled, err := e.child.handle(value)
+		if err != nil {
+			return false, err
 		}
+		if handled {
+			if e.child.done() {
+				e.child = nil
+			}
+			return true, nil
+		}
+		e.child = nil
+	}
 
-		return true, nil
+	if e.next < len(e.tplLine.entryLines) {
+		handled, err := e.handleLine(value)
+		if err != nil || handled {
+			return handled, err
+		}
 	}
 
 	if value == "" && e.tail > 0 {
-		e.src.Items = append(e.src.Items, &LineFeed{nil, e.src, 1})
+		e.newLine()
 		e.tail--
 		return true, nil
 	}
@@ -66,19 +87,105 @@ func (e *entryState) handle(value string) (bool, error) {
 	return false, nil
 }
 
+// handleLine разбирает строку, пока не все строки шаблона найдены.
+func (e *entryState) handleLine(value string) (bool, error) {
+	if value == "" {
+		e.newLine()
+		return true, nil
+	}
+
+	tplLine := e.tplLine.entryLines[e.next]
+	if tplLine.tplEntry != nil {
+		return e.handleNested(value, tplLine)
+	}
+
+	line, matched, err := parse(value, tplLine.nodes, e.src)
+	if err != nil {
+		return false, err
+	}
+	e.appendLine(line, matched)
+
+	return true, nil
+}
+
+// handleNested разбирает строку на месте вложенного дочернего шаблона:
+// новая запись, строка шаблона после записей или тело между записями.
+func (e *entryState) handleNested(value string, tplLine *templateLine) (bool, error) {
+	line, matched, err := parse(value, tplLine.nodes, e.src)
+	if err != nil {
+		return false, err
+	}
+	if matched {
+		e.newLine()
+		inner := &Template{tplLine.tplEntry, e.src, line}
+		e.src.Items = append(e.src.Items, inner)
+		e.child = newEntryState(inner, tplLine)
+		e.skipLF = true
+		return true, nil
+	}
+
+	// записи вложенного шаблона закончились: строка сверяется
+	// со следующей строкой шаблона
+	e.advance()
+	if e.next == len(e.tplLine.entryLines) {
+		return false, nil
+	}
+	if e.tplLine.entryLines[e.next].tplEntry != nil {
+		return e.handleLine(value)
+	}
+
+	line, matched, err = parse(value, e.tplLine.entryLines[e.next].nodes, e.src)
+	if err != nil {
+		return false, err
+	}
+	if !matched {
+		// не следующая строка — тело между записями: остаёмся на вложенном шаблоне
+		e.next--
+	}
+	e.appendLine(line, matched)
+
+	return true, nil
+}
+
+func (e *entryState) appendLine(line []Stringer, matched bool) {
+	e.newLine()
+	e.src.Items = append(e.src.Items, line...)
+	if matched {
+		e.advance()
+	}
+}
+
+func (e *entryState) advance() {
+	e.next++
+	if e.next == len(e.tplLine.entryLines) {
+		e.tail = e.tplLine.entryTail
+	}
+}
+
+func (e *entryState) newLine() {
+	if e.skipLF {
+		e.skipLF = false
+		return
+	}
+	e.src.Items = append(e.src.Items, &LineFeed{nil, e.src, 1})
+}
+
 // finish достраивает пустые строки в конце дочернего шаблона, если файл
 // закончился раньше них: иначе следующий добавленный элемент встанет вплотную.
 func (e *entryState) finish() {
+	if e.child != nil {
+		e.child.finish()
+	}
 	if e.next < len(e.tplLine.entryLines) {
 		return
 	}
 	for ; e.tail > 0; e.tail-- {
-		e.src.Items = append(e.src.Items, &LineFeed{nil, e.src, 1})
+		e.newLine()
 	}
 }
 
 func (e *entryState) done() bool {
-	return e.next == len(e.tplLine.entryLines) && e.tail == 0
+	return e.child == nil && e.next == len(e.tplLine.entryLines) && e.tail == 0
 }
 
 type sourceLine struct {
@@ -205,12 +312,7 @@ func parseContent(content []byte, file *File) error {
 			src := &Template{tplLine.tplEntry, file, line}
 			file.Content = append(file.Content, src)
 
-			if len(tplLine.entryLines) > 1 || tplLine.entryTail > 0 {
-				entry = &entryState{src, tplLine, 1, tplLine.entryTail}
-				if len(tplLine.entryLines) > 1 {
-					entry.tail = 0
-				}
-			}
+			entry = newEntryState(src, tplLine)
 			continue
 		}
 		if matched {
@@ -223,6 +325,14 @@ func parseContent(content []byte, file *File) error {
 			line, matched, err := parse(srcLine.value, next.nodes, file)
 			if err != nil {
 				return err
+			}
+			if matched && next.tplEntry != nil {
+				// записи закончились, начались записи следующего дочернего шаблона
+				src := &Template{next.tplEntry, file, line}
+				file.Content = append(file.Content, src)
+				entry = newEntryState(src, next)
+				tplLine = next
+				continue
 			}
 			if matched {
 				file.Content = append(file.Content, append(line, &LineFeed{nil, file, 1})...)
@@ -300,10 +410,8 @@ func splitTplToLines(content []template.Node) *templateLine {
 			continue
 		case *template.Template:
 			if n.Entry {
-				lines, tail := splitEntryToLines(n.Items)
-				prev = newTemplateLine(lines[0], prev, nil, n)
-				prev.entryLines = lines
-				prev.entryTail = tail
+				prev.next = newEntryLine(n)
+				prev = prev.next
 				continue
 			}
 		}
@@ -318,14 +426,30 @@ func splitTplToLines(content []template.Node) *templateLine {
 	return zeroLine.next
 }
 
-// splitEntryToLines делит дочерний шаблон на непустые строки
-// и считает пустые строки в его конце.
-func splitEntryToLines(items []template.Node) ([][]template.Node, int) {
-	var lines [][]template.Node
+// newEntryLine — строка шаблона для дочернего шаблона.
+func newEntryLine(tpl *template.Template) *templateLine {
+	lines, tail := splitEntryToLines(tpl.Items)
+	return &templateLine{nodes: lines[0].nodes, tplEntry: tpl, entryLines: lines, entryTail: tail}
+}
+
+// splitEntryToLines делит дочерний шаблон на строки (непустые и вложенные
+// дочерние шаблоны) и считает пустые строки в его конце.
+func splitEntryToLines(items []template.Node) ([]*templateLine, int) {
+	var lines []*templateLine
 	var cur []template.Node
 	tail := 0
 
 	for _, item := range items {
+		if inner, ok := item.(*template.Template); ok && inner.Entry {
+			if len(cur) > 0 {
+				lines = append(lines, &templateLine{nodes: cur})
+				cur = nil
+			}
+			lines = append(lines, newEntryLine(inner))
+			tail = 0
+			continue
+		}
+
 		lf, ok := item.(*template.LineFeed)
 		if !ok {
 			cur = append(cur, item)
@@ -336,7 +460,7 @@ func splitEntryToLines(items []template.Node) ([][]template.Node, int) {
 		// перевод строки после последней строки тоже считается пустой строкой:
 		// Template.String сам добавляет "\n" в конец дочернего шаблона
 		if len(cur) > 0 {
-			lines = append(lines, cur)
+			lines = append(lines, &templateLine{nodes: cur})
 			cur = nil
 			tail = lf.Value
 		} else {
@@ -345,12 +469,12 @@ func splitEntryToLines(items []template.Node) ([][]template.Node, int) {
 	}
 
 	if len(cur) > 0 {
-		lines = append(lines, cur)
+		lines = append(lines, &templateLine{nodes: cur})
 		tail = 0
 	}
 
 	if len(lines) == 0 {
-		lines = [][]template.Node{nil}
+		lines = []*templateLine{{}}
 	}
 
 	return lines, tail

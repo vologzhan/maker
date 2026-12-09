@@ -263,7 +263,7 @@ func (s *strategyTemplateEntry) handle(tok lexer.Token) interface{} {
 	}
 
 	switch token := tok.(type) {
-	case lexer.Word, lexer.Separator, lexer.LineFeed, lexer.TemplateStart:
+	case lexer.Word, lexer.Separator, lexer.LineFeed, lexer.TemplateStart, lexer.TemplateChildStart:
 		s.strategyBase.handle(token)
 	case lexer.TemplateChildEnd:
 		lf, ok := s.lexer.NextToken().(lexer.LineFeed)
@@ -310,7 +310,12 @@ func (s *strategyFileGo) handle(tok lexer.Token) interface{} {
 	}
 
 	switch token := tok.(type) {
-	case lexer.Separator, lexer.TemplateStart, lexer.TemplateChildStart:
+	case lexer.Separator:
+		return s.strategyBase.handle(tok)
+	case lexer.TemplateStart, lexer.TemplateChildStart:
+		// место для импортов — сразу после package, даже если дальше
+		// идёт шаблон, а не слово
+		s.addEmptyImports()
 		return s.strategyBase.handle(tok)
 	case lexer.Word:
 		if s.state == stateExpectedWordImport {
@@ -324,9 +329,7 @@ func (s *strategyFileGo) handle(tok lexer.Token) interface{} {
 				break
 			}
 
-			s.buf = append(s.buf, &Imports{})
-			s.buf = append(s.buf, &LineFeed{1, nil})
-			s.state = stateNormal
+			s.addEmptyImports()
 		}
 		s.strategyBase.handle(tok)
 	case lexer.LineFeed:
@@ -336,10 +339,7 @@ func (s *strategyFileGo) handle(tok lexer.Token) interface{} {
 
 		s.strategyBase.handle(tok)
 	case nil:
-		if s.state == stateExpectedWordImport {
-			s.buf = append(s.buf, &Imports{})
-			s.buf = append(s.buf, &LineFeed{1, nil})
-		}
+		s.addEmptyImports()
 
 		return s.strategyBase.handle(tok)
 	default:
@@ -347,6 +347,17 @@ func (s *strategyFileGo) handle(tok lexer.Token) interface{} {
 	}
 
 	return nil
+}
+
+// addEmptyImports добавляет пустой список импортов, если после package его нет.
+func (s *strategyFileGo) addEmptyImports() {
+	if s.state != stateExpectedWordImport {
+		return
+	}
+
+	s.buf = append(s.buf, &Imports{})
+	s.buf = append(s.buf, &LineFeed{1, nil})
+	s.state = stateNormal
 }
 
 type strategyImport struct {
