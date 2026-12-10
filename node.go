@@ -48,6 +48,9 @@ func (n *Node) SetValues(values map[string]string) error {
 	if err := n.readPaths(); err != nil {
 		return err
 	}
+	if err := n.ensureCondEntries(); err != nil {
+		return err
+	}
 
 	for name, value := range values {
 		n.values[name] = value
@@ -66,6 +69,30 @@ func (n *Node) SetValues(values map[string]string) error {
 }
 
 func (n *Node) CreateChild(nspace string, id uuid.UUID, values map[string]string) (*Node, error) {
+	return n.createChild(nspace, id, values, nil)
+}
+
+// CreateChildAt создаёт дочерний узел на позиции index среди Children(nspace):
+// 0 — перед первым, index ≥ числа детей — в конец, как CreateChild. Во всех
+// файлах, где у детей есть записи, запись нового узла встаёт перед записью
+// узла, который стоял на этой позиции.
+func (n *Node) CreateChildAt(nspace string, id uuid.UUID, values map[string]string, index int) (*Node, error) {
+	siblings, err := n.Children(nspace)
+	if err != nil {
+		return nil, err
+	}
+
+	var before *Node
+	if index < len(siblings) {
+		// записи соседа в файлах читает entryParent вместе с файлом
+		before = siblings[max(index, 0)]
+	}
+
+	return n.createChild(nspace, id, values, before)
+}
+
+// createChild создаёт дочерний узел перед узлом before (nil — в конец).
+func (n *Node) createChild(nspace string, id uuid.UUID, values map[string]string, before *Node) (*Node, error) {
 	tpl, ok := n.template.Children[nspace]
 	if !ok {
 		return nil, fmt.Errorf("maker: Node.CreateChild: child namespace '%s' does not exist", nspace)
@@ -77,7 +104,11 @@ func (n *Node) CreateChild(nspace string, id uuid.UUID, values map[string]string
 
 	child := newNode(id, tpl, n, values)
 	child.keyed = true
-	n.children[tpl.Name] = append(n.children[tpl.Name], child)
+	pos := len(n.children[tpl.Name])
+	if i := slices.Index(n.children[tpl.Name], before); before != nil && i >= 0 {
+		pos = i
+	}
+	n.children[tpl.Name] = slices.Insert(n.children[tpl.Name], pos, child)
 
 	for _, tplEntry := range tpl.Entrypoints {
 		srcParent, err := n.entryParent(tplEntry.Parent())
@@ -85,7 +116,11 @@ func (n *Node) CreateChild(nspace string, id uuid.UUID, values map[string]string
 			return nil, err
 		}
 
-		srcEntry, err := source.CreateEntry(tplEntry, srcParent)
+		var srcBefore source.Node
+		if before != nil {
+			srcBefore = before.getEntryByTemplate(tplEntry)
+		}
+		srcEntry, err := source.CreateEntryBefore(tplEntry, srcParent, srcBefore)
 		if err != nil {
 			return nil, err
 		}
@@ -224,6 +259,52 @@ func (n *Node) readUp(tpl template.Fs) error {
 	return nil
 }
 
+// ensureCondEntries заводит пустые условные записи (`⏩▶⬇Ns➡Flag↔…◀⏪`), которых у
+// узла нет: в файле запись есть только при непустом значении, поэтому у прочитанного
+// узла без значения её нет, и без неё значение нельзя было бы поставить. Запись
+// встаёт перед записью следующего по порядку узла, у которого она есть.
+func (n *Node) ensureCondEntries() error {
+	if n.parent == nil {
+		return nil
+	}
+	for _, tplEntry := range n.template.Entrypoints {
+		if !template.IsCondEntry(tplEntry) || n.getEntryByTemplate(tplEntry) != nil {
+			continue
+		}
+
+		// чтение файла может найти запись узла
+		srcParent, err := n.parent.entryParent(tplEntry.Parent())
+		if errors.Is(err, errParentNotFound) {
+			continue // файла нет: записывать некуда
+		}
+		if err != nil {
+			return err
+		}
+		if n.getEntryByTemplate(tplEntry) != nil {
+			continue
+		}
+
+		var srcBefore source.Node
+		siblings := n.parent.children[n.template.Name]
+		for _, sib := range siblings[slices.Index(siblings, n)+1:] {
+			if srcBefore = sib.getEntryByTemplate(tplEntry); srcBefore != nil {
+				break
+			}
+		}
+
+		srcEntry, err := source.CreateEntryBefore(tplEntry, srcParent, srcBefore)
+		if err != nil {
+			return err
+		}
+		n.entrypoints = append(n.entrypoints, srcEntry)
+		if err := setInserts(n, srcEntry); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func (n *Node) getEntryByTemplate(tpl template.Node) source.Node {
 	for _, entry := range n.entrypoints {
 		if tpl == entry.GetTemplate() {
@@ -249,7 +330,7 @@ func (n *Node) entryParent(tpl template.Node) (source.Node, error) {
 
 	dirTpl, ok := tpl.(*template.Dir)
 	if !ok {
-		return nil, errors.New("maker: CreateChild: parent node not found")
+		return nil, errParentNotFound
 	}
 	for _, entry := range n.entrypoints {
 		entryFs, ok := entry.(source.Fs)
@@ -258,8 +339,10 @@ func (n *Node) entryParent(tpl template.Node) (source.Node, error) {
 		}
 	}
 
-	return nil, errors.New("maker: CreateChild: parent node not found")
+	return nil, errParentNotFound
 }
+
+var errParentNotFound = errors.New("maker: CreateChild: parent node not found")
 
 var errSourceNotFound = errors.New("maker: findSourceByTemplate: node not found")
 
@@ -361,7 +444,7 @@ func readSourceByTemplate(node *Node, tpl template.Fs) (bool, error) {
 // hasDetachedMerge — у точки входа есть отсоединённая вставка имени дочернего
 // namespace или вставка имени с пустым значением.
 func hasDetachedMerge(node *Node, src source.Node) bool {
-	for _, child := range source.GetChildren(src) {
+	for _, child := range mergeCandidates(src) {
 		i, ok := child.(*source.Insert)
 		if !ok || !i.Template.ForMerge || node.getCurrentOrParent(i.Template.Namespace) != nil {
 			continue
@@ -372,6 +455,21 @@ func hasDetachedMerge(node *Node, src source.Node) bool {
 	}
 
 	return false
+}
+
+// mergeCandidates — узлы записи, среди которых ищется вставка имени узла: дети записи, а у
+// условной записи (`⏩▶⬇Ns➡Flag↔…◀⏪`) — и вставки внутри её условия.
+func mergeCandidates(src source.Node) []source.Node {
+	children := source.GetChildren(src)
+	if !template.IsCondEntry(src.GetTemplate()) {
+		return children
+	}
+	out := slices.Clone(children)
+	for _, child := range children {
+		out = append(out, source.GetChildren(child)...)
+	}
+
+	return out
 }
 
 // resolveAdjacentInserts делит текст двух вставок подряд (▶ControllerName◀▶EndpointName◀):
@@ -520,11 +618,16 @@ func getInserts(node *Node, src source.Node) error {
 			nodeForInsert.values[ins.Template.Name] = ins.Value
 			nodeForInsert.keyed = true
 		}
+		if !ins.Template.IsKey && ins.Value == "" && source.NotInFile(ins) {
+			// текста в файле нет — значение берётся из узла, чтобы строка
+			// появилась с ним, когда будет написана
+			ins.Value = nodeForInsert.values[ins.Template.Name]
+		}
 	}
 
 	if template.IsEntry(src.GetTemplate()) {
 		var ins *source.Insert
-		for _, child := range source.GetChildren(src) {
+		for _, child := range mergeCandidates(src) {
 			i, ok := child.(*source.Insert)
 			if !ok || !i.Template.ForMerge || i.Detached {
 				continue

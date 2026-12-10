@@ -27,6 +27,9 @@ type templateLine struct {
 
 	// block — строка шаблона из одной блочной вставки
 	block *template.Insert
+	// cond — условная строка шаблона: одна вставка с условием, строка
+	// исходника есть только при непустом значении
+	cond *template.Insert
 }
 
 // entryState — разбор многострочного дочернего шаблона.
@@ -99,6 +102,9 @@ func (e *entryState) handle(value string) (bool, error) {
 			e.advance()
 			return e.handle(value)
 		}
+		if cond := e.tplLine.entryLines[e.next].cond; cond != nil && value != "" {
+			return e.handleCond(value, cond)
+		}
 		handled, err := e.handleLine(value)
 		if err != nil || handled {
 			return handled, err
@@ -112,6 +118,27 @@ func (e *entryState) handle(value string) (bool, error) {
 	}
 
 	return false, nil
+}
+
+// handleCond разбирает строку на месте условной строки шаблона: совпала —
+// строка со значением, иначе условная строка пустая и value сверяется дальше.
+func (e *entryState) handleCond(value string, cond *template.Insert) (bool, error) {
+	line, matched, err := parse(value, e.tplLine.entryLines[e.next].nodes, e.src)
+	if err != nil {
+		return false, err
+	}
+	e.newLine()
+	if !matched {
+		line = []Stringer{emptyCond(cond, e.src)}
+	}
+	e.src.Items = append(e.src.Items, line...)
+	e.skipLF = true
+	e.advance()
+	if matched {
+		return true, nil
+	}
+
+	return e.handle(value)
 }
 
 // handleLine разбирает строку, пока не все строки шаблона найдены.
@@ -144,7 +171,7 @@ func (e *entryState) handleNested(value string, tplLine *templateLine) (bool, er
 	}
 	if matched {
 		e.newLine()
-		inner := &Template{tplLine.tplEntry, e.src, line}
+		inner := &Template{Template: tplLine.tplEntry, Parent: e.src, Items: line}
 		e.src.Items = append(e.src.Items, inner)
 		e.child = newEntryState(inner, tplLine, e.stopAfter(tplLine, e.next))
 		e.skipLF = true
@@ -157,7 +184,7 @@ func (e *entryState) handleNested(value string, tplLine *templateLine) (bool, er
 	if e.next == len(e.tplLine.entryLines) {
 		return false, nil
 	}
-	if e.tplLine.entryLines[e.next].block != nil {
+	if e.tplLine.entryLines[e.next].block != nil || e.tplLine.entryLines[e.next].cond != nil {
 		return e.handle(value)
 	}
 	if e.tplLine.entryLines[e.next].tplEntry != nil {
@@ -288,6 +315,11 @@ func matcher(lines ...*templateLine) func(string) (bool, error) {
 	}
 }
 
+// emptyCond — условная строка без значения (в исходнике её нет).
+func emptyCond(tpl *template.Insert, parent Node) Stringer {
+	return createNodeRecursive(tpl, parent, true).(Stringer)
+}
+
 // lineMatches — строка исходника совпадает со строкой шаблона (nil и строка
 // без узлов, например импорты, не совпадают ни с чем).
 func lineMatches(value string, line *templateLine) (bool, error) {
@@ -383,6 +415,19 @@ func parseContent(content []byte, file *File) error {
 		// неиспользуемый импорт), пропускается: иначе разбор останавливается на ней
 		if srcLine.value != "" && state == stateBase {
 			for tplLine != nil && tplLine.tplEntry == nil && tplLine.imports == nil && tplLine.block == nil && len(tplLine.nodes) > 0 {
+				if tplLine.cond != nil {
+					matched, err := lineMatches(srcLine.value, tplLine)
+					if err != nil {
+						return err
+					}
+					if matched {
+						break
+					}
+					// строки нет: значение пустое
+					file.Content = append(file.Content, emptyCond(tplLine.cond, file))
+					tplLine = tplLine.next
+					continue
+				}
 				found, err := tplLineInRest(srcLine, tplLine, file, found)
 				if err != nil {
 					return err
@@ -474,33 +519,40 @@ func parseContent(content []byte, file *File) error {
 		}
 
 		if matched && tplLine.tplEntry != nil {
-			src := &Template{tplLine.tplEntry, file, line}
-			file.Content = append(file.Content, src)
+			src := newFileEntry(file, tplLine.tplEntry, line)
 
 			entry = newEntryState(src, tplLine, matcher(tplLine, tplLine.next))
 			continue
 		}
 		if matched {
-			file.Content = append(file.Content, append(line, &LineFeed{nil, file, 1})...)
+			file.Content = append(file.Content, withLineFeed(line, tplLine, file)...)
 			tplLine = tplLine.next
 			continue
 		}
 		if tplLine.tplEntry != nil && tplLine.next != nil {
-			next := tplLine.next
+			// после записей — условные строки, которых нет в исходнике
+			next, absent, err := skipAbsentConds(srcLine.value, tplLine.next)
+			if err != nil {
+				return err
+			}
 			line, matched, err := parse(srcLine.value, next.nodes, file)
 			if err != nil {
 				return err
 			}
+			if matched {
+				for _, cond := range absent {
+					file.Content = append(file.Content, emptyCond(cond, file))
+				}
+			}
 			if matched && next.tplEntry != nil {
 				// записи закончились, начались записи следующего дочернего шаблона
-				src := &Template{next.tplEntry, file, line}
-				file.Content = append(file.Content, src)
+				src := newFileEntry(file, next.tplEntry, line)
 				entry = newEntryState(src, next, matcher(next, next.next))
 				tplLine = next
 				continue
 			}
 			if matched {
-				file.Content = append(file.Content, append(line, &LineFeed{nil, file, 1})...)
+				file.Content = append(file.Content, withLineFeed(line, next, file)...)
 				tplLine = next.next
 				continue
 			}
@@ -511,8 +563,63 @@ func parseContent(content []byte, file *File) error {
 	if entry != nil {
 		entry.flushBlocks()
 	}
+	// файл закончился раньше условных строк: значения пустые
+	for ; tplLine != nil && tplLine.cond != nil; tplLine = tplLine.next {
+		file.Content = append(file.Content, emptyCond(tplLine.cond, file))
+	}
 
 	return nil
+}
+
+// withLineFeed — разобранная строка с переводом строки; у условной строки
+// перевод строки выводит сама вставка.
+func withLineFeed(line []Stringer, tplLine *templateLine, file *File) []Stringer {
+	if tplLine.cond != nil {
+		return line
+	}
+	return append(line, &LineFeed{nil, file, 1})
+}
+
+// skipAbsentConds пропускает условные строки шаблона, начиная с tplLine, с
+// которыми value не совпадает (кроме последней строки шаблона); возвращает
+// первую непропущенную строку и шаблоны пропущенных.
+func skipAbsentConds(value string, tplLine *templateLine) (*templateLine, []*template.Insert, error) {
+	var absent []*template.Insert
+	for tplLine.cond != nil && tplLine.next != nil {
+		matched, err := lineMatches(value, tplLine)
+		if err != nil || matched {
+			return tplLine, absent, err
+		}
+		absent = append(absent, tplLine.cond)
+		tplLine = tplLine.next
+	}
+
+	return tplLine, absent, nil
+}
+
+// newFileEntry добавляет в файл запись дочернего шаблона. Перед первой
+// записью группы с пустыми строками шаблона (`⏩↵`) они забираются из уже
+// прочитанных пустых строк исходника: запись выводит их сама.
+func newFileEntry(file *File, tpl *template.Template, items []Stringer) *Template {
+	src := &Template{Template: tpl, Parent: file, Items: items, Gap: tpl.Gap}
+	if tpl.Gap > 0 && isFirstEntry(file.Content, len(file.Content), tpl) {
+		src.Gap = 0
+		text := concat(file.Content)
+		blank := len(text) - len(strings.TrimRight(text, "\n")) - 1
+		for src.Gap < tpl.Gap && src.Gap < blank {
+			lf, ok := file.Content[len(file.Content)-1].(*LineFeed)
+			if !ok {
+				break
+			}
+			src.Gap++
+			if lf.Value--; lf.Value == 0 {
+				file.Content = file.Content[:len(file.Content)-1]
+			}
+		}
+	}
+	file.Content = append(file.Content, src)
+
+	return src
 }
 
 // tplLineInRest — строка шаблона совпадает с текущей или одной из следующих
@@ -578,9 +685,10 @@ func splitTplToLines(content []template.Node) *templateLine {
 			imps = n
 			continue
 		case *template.Insert:
-			if n.Block {
-				// блочная вставка — отдельная строка (перевод строки после неё убран из шаблона)
-				prev.next = &templateLine{nodes: []template.Node{n}, block: n}
+			if n.Block || n.Line {
+				// блочная вставка и условная строка — отдельная строка
+				// (перевод строки после неё убран из шаблона)
+				prev.next = ownLine(n)
 				prev = prev.next
 				continue
 			}
@@ -600,6 +708,17 @@ func splitTplToLines(content []template.Node) *templateLine {
 	}
 
 	return zeroLine.next
+}
+
+// ownLine — строка шаблона из блочной вставки или условной строки.
+func ownLine(ins *template.Insert) *templateLine {
+	line := &templateLine{nodes: []template.Node{ins}}
+	if ins.Block {
+		line.block = ins
+	} else {
+		line.cond = ins
+	}
+	return line
 }
 
 // newEntryLine — строка шаблона для дочернего шаблона.
@@ -625,8 +744,8 @@ func splitEntryToLines(items []template.Node) ([]*templateLine, int) {
 			tail = 0
 			continue
 		}
-		if ins, ok := item.(*template.Insert); ok && ins.Block {
-			lines = append(lines, &templateLine{nodes: []template.Node{ins}, block: ins})
+		if ins, ok := item.(*template.Insert); ok && (ins.Block || ins.Line) {
+			lines = append(lines, ownLine(ins))
 			tail = 0
 			continue
 		}
@@ -692,7 +811,7 @@ func parseImports(imps []string, tpl *template.Imports, f *File) error {
 			name = nameAndAlias[0]
 		}
 
-		srcImp := &Import{nil, srcImps, nil, nil}
+		srcImp := &Import{Parent: srcImps}
 		srcImps.Items = append(srcImps.Items, srcImp)
 
 		for i, tplImp := range tplImps {
@@ -737,6 +856,18 @@ func parseImports(imps []string, tpl *template.Imports, f *File) error {
 		srcImp.Alias = []Stringer{
 			&Word{nil, srcImp, alias},
 		}
+	}
+
+	// импорты шаблона, которых нет в файле (удалены как неиспользуемые):
+	// снова понадобятся, когда появится использующий их код (например,
+	// условная строка); неиспользуемые убираются при записи
+	for _, tplImp := range tplImps {
+		if tplImp.Entry {
+			continue
+		}
+		srcImp := createNodeRecursive(tplImp, srcImps, true).(*Import)
+		srcImp.Restored = true
+		srcImps.Items = append(srcImps.Items, srcImp)
 	}
 
 	return nil
@@ -912,7 +1043,7 @@ func stringToNode(match []string, matchPos *int, tpl template.Node, parent Node)
 		}
 		return out
 	case *template.Template:
-		out := &Template{tpl, parent, nil}
+		out := &Template{Template: tpl, Parent: parent}
 
 		*matchPos++
 		for _, tpl := range tpl.Items {

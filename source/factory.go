@@ -24,6 +24,44 @@ func CreateEntry(tpl template.Node, parent Node) (Node, error) {
 	return entry, nil
 }
 
+// CreateEntryBefore создаёт запись дочернего шаблона перед записью before
+// того же родителя; before nil или у другого родителя — как CreateEntry.
+func CreateEntryBefore(tpl template.Node, parent Node, before Node) (Node, error) {
+	if before == nil || before.GetParent() != parent {
+		return CreateEntry(tpl, parent)
+	}
+
+	entry := createNodeRecursive(tpl, parent, false)
+	switch parent := parent.(type) {
+	case *File:
+		parent.Content = insertBefore(parent.Content, entry.(Stringer), before)
+	case *Template:
+		parent.Items = insertBefore(parent.Items, entry.(Stringer), before)
+	case *Imports:
+		i := slices.Index(parent.Items, before.(*Import))
+		parent.Items = slices.Insert(parent.Items, i, entry.(*Import))
+	default:
+		if err := addEntryToParent(entry, parent); err != nil {
+			return nil, err
+		}
+	}
+
+	return entry, nil
+}
+
+// insertBefore вставляет запись перед before. Если before была первой в
+// группе с пустыми строками (`⏩↵`), они переходят к новой записи.
+func insertBefore(items []Stringer, child Stringer, before Node) []Stringer {
+	i := slices.IndexFunc(items, func(s Stringer) bool { return Node(s) == before })
+	if t, ok := child.(*Template); ok {
+		if b, ok := before.(*Template); ok && isFirstEntry(items, i, b.Template) {
+			t.Gap = b.Gap
+		}
+	}
+
+	return slices.Insert(items, i, child)
+}
+
 func addEntryToParent(child, parent Node) error {
 	switch parent := parent.(type) {
 	case nil:
@@ -140,7 +178,7 @@ func createNodeRecursive(tpl template.Node, parent Node, skipEntry bool) Node {
 		if tpl.Entry && skipEntry {
 			return nil
 		}
-		src := &Template{tpl, parent, nil}
+		src := &Template{Template: tpl, Parent: parent, Gap: tpl.Gap}
 		for _, tpl := range tpl.Items {
 			// вложенный дочерний шаблон создаётся вместе со своим узлом
 			if newNode := createNodeRecursive(tpl, src, true); newNode != nil {
@@ -170,7 +208,7 @@ func createNodeRecursive(tpl template.Node, parent Node, skipEntry bool) Node {
 		if tpl.Entry && skipEntry {
 			return nil
 		}
-		src := &Import{tpl, parent.(*Imports), nil, nil}
+		src := &Import{Template: tpl, Parent: parent.(*Imports)}
 		for _, tpl := range tpl.Name {
 			src.Name = append(src.Name, createNodeRecursive(tpl, src, true).(Stringer))
 		}

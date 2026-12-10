@@ -3,6 +3,8 @@ package source
 import (
 	"fmt"
 	"strings"
+
+	"github.com/vologzhan/maker/template"
 )
 
 type Stringer interface {
@@ -16,7 +18,7 @@ func (n *LineFeed) String() string  { return strings.Repeat("\n", n.Value) }
 
 func (n *Template) String() string {
 	if n.Template.Entry {
-		if endsWithBlock(n.Items) {
+		if endsWithOwnLine(n.Items) {
 			// перевод строки последней строки принадлежит блочной вставке
 			return concat(n.Items)
 		}
@@ -29,14 +31,15 @@ func (n *Template) String() string {
 	return ""
 }
 
-// endsWithBlock — последняя непустая строка узлов — блочная вставка.
-func endsWithBlock(items []Stringer) bool {
+// endsWithOwnLine — последняя непустая строка узлов — блочная вставка или
+// условная строка: свой перевод строки они выводят сами.
+func endsWithOwnLine(items []Stringer) bool {
 	for i := len(items) - 1; i >= 0; i-- {
 		if _, ok := items[i].(*LineFeed); ok {
 			continue
 		}
 		ins, ok := items[i].(*Insert)
-		return ok && ins.Template != nil && ins.Template.Block
+		return ok && ins.Template != nil && (ins.Template.Block || ins.Template.Line)
 	}
 	return false
 }
@@ -76,6 +79,9 @@ func (n *Insert) String() string {
 		if n.Value == "" {
 			return ""
 		}
+		if n.Template.Line {
+			return concat(n.Items) + "\n"
+		}
 		return concat(n.Items)
 	}
 
@@ -107,8 +113,30 @@ func (n *Import) String() string {
 
 func concat(nodes []Stringer) string {
 	buf := strings.Builder{}
-	for _, node := range nodes {
-		buf.WriteString(node.String())
+	for i, node := range nodes {
+		text := node.String()
+		if t, ok := node.(*Template); ok && t.Gap > 0 && text != "" && isFirstEntry(nodes, i, t.Template) {
+			buf.WriteString(strings.Repeat("\n", t.Gap))
+		}
+		buf.WriteString(text)
 	}
 	return buf.String()
+}
+
+// isFirstEntry — запись шаблона tpl на позиции i первая в группе: ближайший
+// перед ней узел, не перевод строки, — не запись того же шаблона.
+// Условные записи без значения (их нет в файле) пропускаются.
+func isFirstEntry(nodes []Stringer, i int, tpl *template.Template) bool {
+	for i--; i >= 0; i-- {
+		if _, ok := nodes[i].(*LineFeed); ok {
+			continue
+		}
+		if nodes[i].GetTemplate() != tpl {
+			return true
+		}
+		if !tpl.Cond || nodes[i].String() != "" {
+			return false
+		}
+	}
+	return true
 }

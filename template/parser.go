@@ -80,8 +80,9 @@ func parseContentGo(content []byte) []Node {
 	}), false)
 }
 
-// ownBlockLineFeeds убирает из шаблона перевод строки после блочной вставки:
-// он принадлежит вставке и выводится только при непустом значении. Блочная
+// ownBlockLineFeeds убирает из шаблона перевод строки после блочной вставки
+// и условной строки (вставка с условием одна на строке, не первая строка
+// дочернего шаблона): он принадлежит вставке и выводится только при непустом значении. Блочная
 // вставка стоит одна на строке: перед ней начало файла или перевод строки,
 // после — перевод строки (в дочернем шаблоне — может быть его конец).
 func ownBlockLineFeeds(nodes []Node, inEntry bool) []Node {
@@ -89,39 +90,109 @@ func ownBlockLineFeeds(nodes []Node, inEntry bool) []Node {
 	for i := 0; i < len(nodes); i++ {
 		switch n := nodes[i].(type) {
 		case *Template:
+			if n.Entry && n.Gap > 0 {
+				out = takeBlankLines(out, n)
+			}
 			if n.Entry {
 				n.Items = ownBlockLineFeeds(n.Items, true)
+				markCondEntry(n)
 			} else if hasBlock(n.Items) {
 				panic("template: block insert (☰) must be alone on its line")
 			}
 		case *Insert:
+			if len(n.Items) > 0 && isLineStart(out, inEntry) && endsLine(nodes, i, inEntry) {
+				// условная строка: перевод строки после неё принадлежит вставке
+				n.Line = true
+				out = append(out, n)
+				i += skipLineFeed(nodes, i, &out)
+				continue
+			}
 			if !n.Block {
 				break
 			}
 			if !isLineStart(out, inEntry) {
 				panic("template: block insert (☰) must be alone on its line")
 			}
+			if !endsLine(nodes, i, inEntry) {
+				panic("template: block insert (☰) must be followed by line feed")
+			}
 			out = append(out, n)
-			if i+1 == len(nodes) {
-				if inEntry {
-					continue
-				}
-				panic("template: block insert (☰) must be followed by line feed")
-			}
-			lf, ok := nodes[i+1].(*LineFeed)
-			if !ok {
-				panic("template: block insert (☰) must be followed by line feed")
-			}
-			i++
-			if lf.Value > 1 {
-				out = append(out, &LineFeed{Value: lf.Value - 1})
-			}
+			i += skipLineFeed(nodes, i, &out)
 			continue
 		}
 		out = append(out, nodes[i])
 	}
 
 	return out
+}
+
+// markCondEntry — дочерний шаблон из одной вставки с условием — условная запись: вставка
+// выводит строку вместе с переводом строки, пустое значение — записи в файле нет.
+func markCondEntry(tpl *Template) {
+	if len(tpl.Items) != 1 {
+		return
+	}
+	ins, ok := tpl.Items[0].(*Insert)
+	if !ok || len(ins.Items) == 0 || ins.Block {
+		return
+	}
+	ins.Line = true
+	tpl.Cond = true
+}
+
+// takeBlankLines — пустые строки шаблона над `⏩↵` принадлежат группе: убираются из текста и
+// становятся её Gap (пишутся, только если записи есть). Нет пустых строк — Gap равен числу `↵`.
+// Перевод строки, которым кончается строка над группой, остаётся (после дочернего шаблона его
+// уже забрал `⏪`).
+func takeBlankLines(out []Node, tpl *Template) []Node {
+	if len(out) == 0 {
+		return out
+	}
+	lf, ok := out[len(out)-1].(*LineFeed)
+	if !ok {
+		return out
+	}
+	ownLine := 1
+	if len(out) > 1 {
+		if prev, ok := out[len(out)-2].(*Template); ok && prev.Entry {
+			ownLine = 0
+		}
+	}
+	blank := lf.Value - ownLine
+	if blank <= 0 {
+		return out
+	}
+	if tpl.Gap > 1 {
+		panic("template: blank lines above the child template already set the gap, use a single ↵")
+	}
+	tpl.Gap = blank
+	if ownLine == 0 {
+		return out[:len(out)-1]
+	}
+	out[len(out)-1] = &LineFeed{Value: ownLine}
+
+	return out
+}
+
+// endsLine — после узла i перевод строки или конец дочернего шаблона.
+func endsLine(nodes []Node, i int, inEntry bool) bool {
+	if i+1 == len(nodes) {
+		return inEntry
+	}
+	_, ok := nodes[i+1].(*LineFeed)
+	return ok
+}
+
+// skipLineFeed убирает перевод строки после узла i (лишние пустые строки
+// остаются в out); возвращает, сколько узлов пропущено.
+func skipLineFeed(nodes []Node, i int, out *[]Node) int {
+	if i+1 == len(nodes) {
+		return 0
+	}
+	if lf := nodes[i+1].(*LineFeed); lf.Value > 1 {
+		*out = append(*out, &LineFeed{Value: lf.Value - 1})
+	}
+	return 1
 }
 
 // isLineStart — следующий узел шаблона начинает строку.
@@ -239,7 +310,8 @@ func (s *strategyTemplate) handle(tok lexer.Token) interface{} {
 			s.child = nil
 		}
 
-		if _, ok := item.(*Insert); ok {
+		// вставка внутри текста условия (↔) не превращает его в простой шаблон
+		if _, ok := item.(*Insert); ok && s.state != stateInsertWithCondition {
 			s.state = stateSimpleTemplate
 		}
 
@@ -294,7 +366,7 @@ func (s *strategyTemplate) handle(tok lexer.Token) interface{} {
 				Items:     s.buf[2:],
 			}
 		case stateSimpleTemplate:
-			return &Template{s.buf, false, nil}
+			return &Template{Items: s.buf}
 		case stateInsertWithFunc:
 			if s.hasDefault {
 				panic("template: default value (≔) is allowed only in a simple insert")
@@ -331,12 +403,16 @@ func (s *strategyTemplate) handle(tok lexer.Token) interface{} {
 
 type strategyTemplateEntry struct {
 	strategyBase
+	gap int
 }
 
 func (s *strategyTemplateEntry) handle(tok lexer.Token) interface{} {
 	if s.child != nil {
 		item := s.child.handle(tok)
 		if item != nil {
+			if inner, ok := item.(*Template); ok && inner.Gap > 0 {
+				panic("template: gap (↵) is not allowed in a nested child template")
+			}
 			s.buf = append(s.buf, item.(Node))
 			s.child = nil
 		}
@@ -347,6 +423,11 @@ func (s *strategyTemplateEntry) handle(tok lexer.Token) interface{} {
 	switch token := tok.(type) {
 	case lexer.Word, lexer.Separator, lexer.LineFeed, lexer.TemplateStart, lexer.TemplateChildStart:
 		s.strategyBase.handle(token)
+	case lexer.TemplateGap:
+		if len(s.buf) > 0 {
+			panic("template: gap (↵) must follow the child template start (⏩) immediately")
+		}
+		s.gap++
 	case lexer.TemplateChildEnd:
 		lf, ok := s.lexer.NextToken().(lexer.LineFeed)
 		if !ok {
@@ -354,7 +435,7 @@ func (s *strategyTemplateEntry) handle(tok lexer.Token) interface{} {
 		}
 		s.lexer.GoBack(int(lf) - 1)
 
-		return &Template{s.buf, true, nil}
+		return &Template{Items: s.buf, Entry: true, Gap: s.gap}
 	default:
 		panic(fmt.Sprintf("strategy template entry, unexpected token type: '%T'", token))
 	}

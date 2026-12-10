@@ -22,6 +22,8 @@ func analyze(current Node, nspace *Namespace) {
 			}
 			addPath(currentNspace, child)
 			currentNspace.Values[child.Name] = true
+			// вставки в тексте условия (↔)
+			analyze(child, nspace)
 		case *key:
 			addKeyForce(nspace, current.(Fs))
 		default:

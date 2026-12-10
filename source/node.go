@@ -32,6 +32,10 @@ type (
 		Template *template.Template
 		Parent   Node
 		Items    []Stringer
+		// Gap — пустые строки перед записью, если она первая в группе
+		// (шаблон `⏩↵`): у новой записи — из шаблона, у прочитанной первой —
+		// сколько их было в исходнике
+		Gap int
 	}
 	Insert struct {
 		Template *template.Insert
@@ -52,6 +56,9 @@ type (
 		Parent   *Imports
 		Name     []Stringer
 		Alias    []Stringer
+		// Restored — импорт из шаблона, которого нет в файле (удалён как
+		// неиспользуемый): пишется, а неиспользуемый снова убирается при записи
+		Restored bool
 	}
 	Word struct {
 		Template *template.Word
@@ -293,12 +300,7 @@ func (n *Imports) AddImportByTypeGo(typeGo string) {
 		}
 	}
 
-	imp := &Import{
-		nil,
-		n,
-		make([]Stringer, 1),
-		nil,
-	}
+	imp := &Import{Parent: n, Name: make([]Stringer, 1)}
 
 	imp.Name[0] = &Word{
 		nil,
@@ -307,6 +309,24 @@ func (n *Imports) AddImportByTypeGo(typeGo string) {
 	}
 
 	n.Items = append(n.Items, imp)
+}
+
+// NotInFile — узел создан из шаблона при чтении, в файле его нет: внутри
+// условной строки без значения или восстановленного импорта.
+func NotInFile(n Node) bool {
+	for p := n.GetParent(); p != nil; p = p.GetParent() {
+		switch p := p.(type) {
+		case *Insert:
+			if p.Template.Line && p.Value == "" {
+				return true
+			}
+		case *Import:
+			return p.Restored
+		case Fs:
+			return false
+		}
+	}
+	return false
 }
 
 func DeleteNode(n Node) error {

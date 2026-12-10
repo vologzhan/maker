@@ -25,8 +25,14 @@ type (
 		parent  Node
 	}
 	Template struct {
-		Items  []Node
-		Entry  bool
+		Items []Node
+		Entry bool
+		// Gap — пустые строки перед первой записью дочернего шаблона (`⏩↵`):
+		// пишутся, только если записи есть
+		Gap int
+		// Cond — условная запись: дочерний шаблон из одной вставки с условием
+		// (`⏩▶⬇Ns➡Flag↔текст◀⏪`). Запись есть в файле только при непустом значении
+		Cond   bool
 		parent Node
 	}
 	Insert struct {
@@ -42,7 +48,11 @@ type (
 		// Block — блочная вставка (`▶☰Ns➡Name◀`): одна на строке шаблона, значение —
 		// строки исходника между соседними строками шаблона; перевод строки после
 		// вставки принадлежит ей (выводится только при непустом значении)
-		Block  bool
+		Block bool
+		// Line — условная строка (`▶Ns➡Name↔текст◀` одна на строке шаблона):
+		// пишется вместе с переводом строки только при непустом значении,
+		// при чтении наличие строки задаёт значение
+		Line   bool
 		parent Node
 	}
 	Imports struct {
@@ -112,6 +122,12 @@ func UpToFsNode(n Node) (Fs, error) {
 	}
 
 	return nil, errors.New("template: UpToFsNode: not found")
+}
+
+// IsCondEntry — tpl — условная запись (Template.Cond).
+func IsCondEntry(tpl Node) bool {
+	t, ok := tpl.(*Template)
+	return ok && t.Entry && t.Cond
 }
 
 func IsEntry(tpl Node) bool {

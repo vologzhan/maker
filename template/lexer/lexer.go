@@ -32,6 +32,7 @@ func NewContentLexer(buf string) *Lexer {
 			'⬇': TemplateKey("⬇"),
 			'≔': TemplateDefault("≔"),
 			'☰': TemplateBlock("☰"),
+			'↵': TemplateGap("↵"),
 		},
 	}
 }
@@ -55,6 +56,7 @@ type (
 	TemplateCondition  string
 	TemplateDefault    string
 	TemplateBlock      string
+	TemplateGap        string
 )
 
 type Token interface {
@@ -73,6 +75,7 @@ func (t TemplateSeparator) String() string  { return string(t) }
 func (t TemplateCondition) String() string  { return string(t) }
 func (t TemplateDefault) String() string    { return string(t) }
 func (t TemplateBlock) String() string      { return string(t) }
+func (t TemplateGap) String() string        { return string(t) }
 
 const (
 	stateStart = iota
