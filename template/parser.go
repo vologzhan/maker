@@ -462,11 +462,16 @@ func (s *strategyFileGo) handle(tok lexer.Token) interface{} {
 		if item != nil {
 			s.buf = append(s.buf, item.(Node))
 
+			s.child = nil
+
 			if _, ok := item.(*Imports); ok {
 				s.state = stateNormal
+				// импорт одной строкой заканчивается переводом строки: он отделяет импорты от
+				// следующей строки шаблона, как после закрывающей скобки
+				if _, ok := tok.(lexer.LineFeed); ok {
+					s.strategyBase.handle(tok)
+				}
 			}
-
-			s.child = nil
 		}
 
 		return nil

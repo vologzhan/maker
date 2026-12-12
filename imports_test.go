@@ -138,3 +138,32 @@ func TestImportByTypeKeepsManualImports(t *testing.T) {
 		"\treturn fmt.Sprint(r.ServiceId)\n"+
 		"}\n", readFile(t, reqPath))
 }
+
+// Импорт одной строкой в шаблоне: строка шаблона после него читается из файла, переименование
+// узла меняет её (раньше она склеивалась с импортом и оставалась обычным текстом).
+func TestLineAfterSingleLineImportRenamed(t *testing.T) {
+	dir := t.TempDir()
+	source.Test = false
+	nspace, err := template.New(fstest.MapFS{
+		"tpl/entity/{!entity-name}.go.t": &fstest.MapFile{Data: []byte("package entity\n\n" +
+			"import \"github.com/uptrace/bun\"\n\n" +
+			"type ▶EntityName◀ struct {\n" +
+			"\tbun.BaseModel `bun:\"table:▶⬇Entity➡NameDb◀\"`\n" +
+			"}\n")},
+	}, "tpl")
+	require.NoError(t, err)
+	root, err := New(nspace, dir)
+	require.NoError(t, err)
+
+	src := func(name, table string) string {
+		return "package entity\n\nimport \"github.com/uptrace/bun\"\n\n" +
+			"type " + name + " struct {\n\tbun.BaseModel `bun:\"table:" + table + "\"`\n}\n"
+	}
+	writeFiles(t, dir, map[string]string{"entity/user.go": src("User", "user")})
+
+	childByName(t, root, "entity", "user").mustSetValues(t, map[string]string{"name": "account", "name_db": "account"})
+	root.mustFlush(t)
+
+	assert.NoFileExists(t, filepath.Join(dir, "entity/user.go"))
+	assert.Equal(t, src("Account", "account"), readFile(t, filepath.Join(dir, "entity/account.go")))
+}
