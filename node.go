@@ -418,11 +418,11 @@ func readSourceByTemplate(node *Node, tpl template.Fs) (bool, error) {
 
 		processed := make(map[source.Node]bool)
 		for _, src := range sources {
-			// содержимое файла, который сам является точкой входа дочернего
-			// namespace, разбирается через файл: иначе вставки дочернего
-			// namespace окажутся на уровне текущего узла
-			if f, ok := src.GetParent().(*source.File); ok && isChildEntry(node, f) {
-				src = f
+			// исходник внутри точки входа дочернего namespace (файл или папка, в том
+			// числе на несколько уровней выше) разбирается с самой внешней такой точки:
+			// иначе вставки дочерних namespace окажутся на уровне текущего узла
+			if outer := outerChildEntry(node, entry, src); outer != nil {
+				src = outer
 			}
 			if processed[src] {
 				continue
@@ -553,13 +553,36 @@ func knownInsertText(node *Node, ins *source.Insert) (string, bool) {
 	return value, true
 }
 
-// isChildEntry — файл является точкой входа дочернего (не текущего и не родительского) namespace.
-func isChildEntry(node *Node, f *source.File) bool {
-	if !template.IsEntry(f.GetTemplate()) {
+// outerChildEntry — самая внешняя точка входа дочернего namespace среди src и его
+// предков ниже entry; nil — такой нет.
+func outerChildEntry(node *Node, entry, src source.Node) source.Node {
+	var outer source.Node
+	for current := src; current != nil && current != entry; current = current.GetParent() {
+		if isChildEntry(node, current) {
+			outer = current
+		}
+	}
+
+	return outer
+}
+
+// isChildEntry — файл или папка является точкой входа дочернего (не текущего и не
+// родительского) namespace.
+func isChildEntry(node *Node, src source.Node) bool {
+	var name []source.Stringer
+	switch fs := src.(type) {
+	case *source.File:
+		name = fs.Name
+	case *source.Dir:
+		name = fs.Name
+	default:
+		return false
+	}
+	if !template.IsEntry(src.GetTemplate()) {
 		return false
 	}
 
-	for _, child := range f.Name {
+	for _, child := range name {
 		ins, ok := child.(*source.Insert)
 		if !ok || !ins.Template.ForMerge {
 			continue
