@@ -3,9 +3,11 @@ package source
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+
 	slicesHelper "github.com/vologzhan/maker-common/slices"
 	"github.com/vologzhan/maker/template"
-	"slices"
 )
 
 type (
@@ -279,6 +281,38 @@ func (n *Insert) SetValue(v string) error {
 	imports.AddImportByTypeGo(n.Value)
 
 	return nil
+}
+
+// NameTaken — имя занято импортом этого файла (псевдоним или последний сегмент пути).
+func (n *Imports) NameTaken(name string) bool {
+	for _, imp := range n.Items {
+		if importName(concat(imp.Alias), concat(imp.Name)) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// ImportPath — путь импорта файла, доступного в коде под именем name; пусто — такого нет.
+func ImportPath(file *File, name string) string {
+	imports := fileImports(file)
+	if imports == nil {
+		return ""
+	}
+	for _, imp := range imports.Items {
+		if imp.codeName() == name {
+			return concat(imp.Name)
+		}
+	}
+	return ""
+}
+
+// importName — псевдоним, если он есть, иначе последний сегмент пути импорта.
+func importName(alias, path string) string {
+	if alias != "" {
+		return alias
+	}
+	return path[strings.LastIndex(path, "/")+1:]
 }
 
 func (n *Imports) AddImportByTypeGo(typeGo string) {

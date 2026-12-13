@@ -2,14 +2,22 @@ package template
 
 import (
 	"fmt"
-	"github.com/vologzhan/maker-common/strcase"
-	"github.com/vologzhan/maker/template/lexer"
 	"io/fs"
 	"path/filepath"
 	"strings"
+
+	"github.com/vologzhan/maker-common/strcase"
+	"github.com/vologzhan/maker/template/lexer"
 )
 
+// maxDirDepth — глубже этого шаблон не читается: так цикл симлинков даёт ошибку, а не бесконечный обход.
+const maxDirDepth = 64
+
 func parseDir(fsys fs.FS, path string) (*Dir, error) {
+	if strings.Count(path, "/") > maxDirDepth {
+		return nil, fmt.Errorf("template: %s: вложенность директорий больше %d, возможно цикл симлинков", path, maxDirDepth)
+	}
+
 	dir := &Dir{
 		Name: parseName(filepath.Base(path)),
 	}
@@ -22,11 +30,20 @@ func parseDir(fsys fs.FS, path string) (*Dir, error) {
 	for _, entry := range entries {
 		entryPath := filepath.Join(path, entry.Name())
 
+		// fs.Stat переходит по симлинку: тип берётся у цели, а не у ссылки
+		info, err := fs.Stat(fsys, entryPath)
+		if err != nil {
+			return nil, err
+		}
+
 		var item Node
-		if entry.IsDir() {
+		if info.IsDir() {
 			item, err = parseDir(fsys, entryPath)
 		} else {
 			item, err = parseFile(fsys, entryPath)
+		}
+		if err != nil {
+			return nil, err
 		}
 
 		dir.Items = append(dir.Items, item)

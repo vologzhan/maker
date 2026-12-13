@@ -2,8 +2,9 @@ package source
 
 import (
 	"fmt"
-	"github.com/vologzhan/maker/template"
 	"slices"
+
+	"github.com/vologzhan/maker/template"
 )
 
 func New(tpl *template.Dir, path string) *Dir {
@@ -94,8 +95,15 @@ func addEntryToParent(child, parent Node) error {
 // а если записей нет — после ближайшего предшествующего ему в шаблоне узла,
 // который есть в исходнике (например, после записей другого дочернего шаблона).
 func insertEntry(tplItems []template.Node, items []Stringer, child Stringer) ([]Stringer, error) {
-	tpl := child.GetTemplate()
+	pos, err := entryPosition(tplItems, items, child.GetTemplate())
+	if err != nil {
+		return nil, err
+	}
+	return slices.Insert(items, pos, child), nil
+}
 
+// entryPosition — позиция новой записи шаблона tpl среди items, см. insertEntry.
+func entryPosition(tplItems []template.Node, items []Stringer, tpl template.Node) (int, error) {
 	var tplPrev []template.Node // ближайший — первым
 	for _, n := range tplItems {
 		if n == tpl {
@@ -119,11 +127,15 @@ func insertEntry(tplItems []template.Node, items []Stringer, child Stringer) ([]
 				}
 			}
 
-			return slices.Insert(items, pos, child), nil
+			return pos, nil
 		}
 	}
 
-	return nil, fmt.Errorf("source: addEntryToParent: in file no found place to insert node")
+	if len(tplPrev) == 0 {
+		return 0, nil // перед записями в шаблоне ничего нет
+	}
+
+	return 0, fmt.Errorf("source: addEntryToParent: in file no found place to insert node")
 }
 
 func createNodeRecursive(tpl template.Node, parent Node, skipEntry bool) Node {

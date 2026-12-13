@@ -167,3 +167,36 @@ func TestLineAfterSingleLineImportRenamed(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(dir, "entity/user.go"))
 	assert.Equal(t, src("Account", "account"), readFile(t, filepath.Join(dir, "entity/account.go")))
 }
+
+// Импорт шаблона, который не записан в файле, не восстанавливается, если его имя (http)
+// занято импортом файла net/http: второй http в файле не появляется.
+func TestRestoredImportSkipsTakenName(t *testing.T) {
+	dir := t.TempDir()
+	writeImportsService(t, dir, "package request\n\n"+
+		"import \"net/http\"\n\n"+
+		"type EntityList struct {\n}\n\n"+
+		"var _ http.Request\n")
+	reqPath := filepath.Join(dir, "request/entity.go")
+
+	tpl := maps.Clone(controllerTpl)
+	delete(tpl, "tpl/request/{controller-name}.txt.t")
+	tpl["tpl/request/{controller-name}.go.t"] = &fstest.MapFile{Data: []byte("package request\n\n" +
+		"import \"x/util/http\"\n\n" +
+		"⏩type ▶ControllerName◀▶EndpointName◀ struct {\n" +
+		"⏩\t▶⬇InputName◀ ▶⬇Input➡TypeGo◀⏪\n" +
+		"}\n" +
+		"⏪\n" +
+		"var _ http.Request\n")}
+	source.Test = false
+	nspace, err := template.New(tpl, "tpl")
+	require.NoError(t, err)
+	root, err := New(nspace, dir)
+	require.NoError(t, err)
+
+	list := listEndpoint(t, root)
+	_, err = list.CreateChild("input", uuid.New(), map[string]string{"name": "id", "type_go": "string"})
+	require.NoError(t, err)
+	require.NoError(t, root.Flush())
+
+	assert.NotContains(t, readFile(t, reqPath), "x/util/http")
+}

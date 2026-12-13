@@ -2,11 +2,13 @@ package source
 
 import (
 	"fmt"
-	"github.com/vologzhan/maker/template"
 	"os"
 	pathBase "path"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/vologzhan/maker/template"
 )
 
 var Test = false
@@ -270,7 +272,22 @@ func getSortedDirTplItems(nodes []template.Node) []template.Fs {
 		}
 	}
 
+	// длинная постоянная часть имени первой: `{x}_factory.go` берёт свой файл раньше `{!x}.go`
+	slices.SortStableFunc(tail, func(a, b template.Fs) int {
+		return constNameLen(b) - constNameLen(a)
+	})
+
 	return append(head, tail...)
+}
+
+func constNameLen(tpl template.Fs) int {
+	var n int
+	for _, nameNode := range tpl.NameNodes() {
+		if w, ok := nameNode.(*template.Word); ok {
+			n += len(w.Value)
+		}
+	}
+	return n
 }
 
 func getDirItemsByTpl(dir *Dir, tpl template.Fs) []Fs {

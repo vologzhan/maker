@@ -3,13 +3,14 @@ package maker
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+
 	"github.com/google/uuid"
 	slicesHelper "github.com/vologzhan/maker-common/slices"
 	"github.com/vologzhan/maker-common/strcase"
 	"github.com/vologzhan/maker/source"
 	"github.com/vologzhan/maker/template"
-	"slices"
-	"strings"
 )
 
 type Node struct {
@@ -134,6 +135,26 @@ func (n *Node) createChild(nspace string, id uuid.UUID, values map[string]string
 	return child, nil
 }
 
+// ImportPath — путь импорта, который занимает имя name в файлах самого узла (псевдоним или
+// последний сегмент пути), в том числе импорта из шаблона, которого в файле нет, потому что он не
+// используется; пусто — имя свободно.
+func (n *Node) ImportPath(name string) (string, error) {
+	if err := n.readPaths(); err != nil {
+		return "", err
+	}
+	for _, entry := range n.entrypoints {
+		file, ok := entry.(*source.File)
+		if !ok {
+			continue
+		}
+		if path := source.ImportPath(file, name); path != "" {
+			return path, nil
+		}
+	}
+
+	return "", nil
+}
+
 // HasValue — значение с таким именем есть в шаблоне namespace узла.
 func (n *Node) HasValue(name string) bool {
 	return n.template.Values[name]
@@ -191,6 +212,87 @@ func (n *Node) Delete() error {
 	return nil
 }
 
+// Move переносит узел к другому родителю того же namespace последним среди
+// Children. Записи узла переезжают из файлов старого родителя в файлы нового без
+// изменений, кроме вставок старого родителя: они получают значения нового. Id узла и
+// детей сохраняются. Ошибка — до любых изменений. Узел, точка входа которого — файл или
+// папка, не переносится.
+func (n *Node) Move(parent *Node) error {
+	if parent == nil || n.parent == nil || parent.template.Children[n.template.Name] != n.template {
+		return fmt.Errorf("maker: Node.Move: parent does not have child namespace '%s'", n.template.Name)
+	}
+	if parent == n.parent {
+		return nil
+	}
+
+	srcParents, err := n.moveTargets(parent)
+	if err != nil {
+		return err
+	}
+
+	for i, entry := range n.entrypoints {
+		if err := source.Move(entry, srcParents[i]); err != nil {
+			return err
+		}
+		if err := rebindInserts(entry, n.parent, parent); err != nil {
+			return err
+		}
+	}
+
+	nspace := n.template.Name
+	n.parent.children[nspace] = slicesHelper.Delete(n.parent.children[nspace], n)
+	parent.children[nspace] = append(parent.children[nspace], n)
+	n.parent = parent
+
+	return nil
+}
+
+// moveTargets читает файлы узла и нового родителя и возвращает узлы исходника, в которые
+// переедут точки входа n, по порядку entrypoints.
+func (n *Node) moveTargets(parent *Node) ([]source.Node, error) {
+	if err := n.readPaths(); err != nil {
+		return nil, err
+	}
+
+	out := make([]source.Node, len(n.entrypoints))
+	for i, entry := range n.entrypoints {
+		srcParent, err := parent.entryParent(entry.GetTemplate().Parent())
+		if err != nil {
+			return nil, fmt.Errorf("maker: Node.Move: %w", err)
+		}
+		if err := source.CheckMove(entry, srcParent); err != nil {
+			return nil, err
+		}
+		out[i] = srcParent
+	}
+
+	return out, nil
+}
+
+// rebindInserts передаёт вставки предков from внутри src таким же предкам to вместе с их
+// значениями. Вставки самого узла и его детей не меняются.
+func rebindInserts(src source.Node, from, to *Node) error {
+	if ins, ok := src.(*source.Insert); ok && !ins.Detached {
+		name := ins.Template.Name
+		oldOwner, newOwner := from.getCurrentOrParent(ins.Template.Namespace), to.getCurrentOrParent(ins.Template.Namespace)
+		if oldOwner != newOwner {
+			oldOwner.inserts[name] = slicesHelper.Delete(oldOwner.inserts[name], ins)
+			newOwner.inserts[name] = append(newOwner.inserts[name], ins)
+			if err := ins.SetValue(newOwner.values[name]); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, child := range source.GetChildren(src) {
+		if err := rebindInserts(child, from, to); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // Flush apply changes to file system.
 // Nodes cannot be rolled back.
 func (n *Node) Flush() error {
@@ -230,6 +332,15 @@ func (n *Node) readKeys(tpl *template.Namespace) error {
 	for _, tplKey := range tpl.Keys {
 		if err := n.readUp(tplKey); err != nil {
 			return err
+		}
+	}
+
+	// ключ в файле самого ребёнка: через родителя читается только первый такой файл
+	for _, child := range slices.Clone(n.children[tpl.Name]) {
+		for _, tplKey := range tpl.Keys {
+			if _, err := readSourceByTemplate(child, tplKey); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -342,7 +453,7 @@ func (n *Node) entryParent(tpl template.Node) (source.Node, error) {
 	return nil, errParentNotFound
 }
 
-var errParentNotFound = errors.New("maker: CreateChild: parent node not found")
+var errParentNotFound = errors.New("maker: parent source node not found")
 
 var errSourceNotFound = errors.New("maker: findSourceByTemplate: node not found")
 

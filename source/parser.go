@@ -2,9 +2,10 @@ package source
 
 import (
 	"fmt"
-	"github.com/vologzhan/maker/template"
 	"regexp"
 	"strings"
+
+	"github.com/vologzhan/maker/template"
 )
 
 const (
@@ -862,7 +863,7 @@ func parseImports(imps []string, tpl *template.Imports, f *File) error {
 	// снова понадобятся, когда появится использующий их код (например,
 	// условная строка); неиспользуемые убираются при записи
 	for _, tplImp := range tplImps {
-		if tplImp.Entry {
+		if tplImp.Entry || srcImps.NameTaken(templateImportName(tplImp)) {
 			continue
 		}
 		srcImp := createNodeRecursive(tplImp, srcImps, true).(*Import)
@@ -871,6 +872,27 @@ func parseImports(imps []string, tpl *template.Imports, f *File) error {
 	}
 
 	return nil
+}
+
+// templateImportName — имя, которым импорт шаблона доступен в коде: псевдоним или последний сегмент пути.
+func templateImportName(imp *template.Import) string {
+	if len(imp.Alias) > 0 {
+		return templateText(imp.Alias)
+	}
+	return importName("", templateText(imp.Name))
+}
+
+func templateText(nodes []template.Node) string {
+	var buf strings.Builder
+	for _, n := range nodes {
+		switch n := n.(type) {
+		case *template.Word:
+			buf.WriteString(n.Value)
+		case *template.Separator:
+			buf.WriteString(n.Value)
+		}
+	}
+	return buf.String()
 }
 
 func getSortedTplImports(imps *template.Imports) []*template.Import {
